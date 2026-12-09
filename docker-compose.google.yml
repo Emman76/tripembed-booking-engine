@@ -1,0 +1,11 @@
+﻿services:
+  app:
+    environment:
+      GOOGLE_CREDENTIALS_PATH: /run/secrets/google
+      GOOGLE_MASTER_SPREADSHEET_ID: ${GOOGLE_MASTER_SPREADSHEET_ID:?Set GOOGLE_MASTER_SPREADSHEET_ID}
+      GOOGLE_CALENDAR_DELEGATE_EMAIL: ${GOOGLE_CALENDAR_DELEGATE_EMAIL:-}
+    secrets:
+      - google
+secrets:
+  google:
+    file: ${GOOGLE_CREDENTIALS_FILE:?Set GOOGLE_CREDENTIALS_FILE}

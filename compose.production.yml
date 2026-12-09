@@ -1,0 +1,24 @@
+services:
+  app:
+    env_file: ${BOOKING_ENV_FILE:-.env}
+    environment:
+      APP_HOST: 0.0.0.0
+    ports: !override
+      - "127.0.0.1:${BOOKING_PRODUCTION_HOST_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r=>{if(!r.ok) process.exit(1)}).catch(()=>process.exit(1))"]
+  caddy:
+    image: caddy:2.10.2-alpine
+    environment:
+      BOOKING_DOMAIN: ${BOOKING_DOMAIN:?Set BOOKING_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      app:
+        condition: service_healthy
+volumes:
+  caddy-data:

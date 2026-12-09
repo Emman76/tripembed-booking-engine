@@ -1,0 +1,38 @@
+services:
+  app:
+    build: .
+    image: ${APP_IMAGE:-travelagent-app:local}
+    environment:
+      MOCK_OPERATOR_TOKEN: ${MOCK_OPERATOR_TOKEN:-}
+      ADMIN_ACCESS_TOKEN: ${ADMIN_ACCESS_TOKEN:-}
+      ADMIN_AUTH_MODE: ${ADMIN_AUTH_MODE:-}
+      ADMIN_GOOGLE_CLIENT_ID: ${ADMIN_GOOGLE_CLIENT_ID:-}
+      ADMIN_GOOGLE_CLIENT_SECRET: ${ADMIN_GOOGLE_CLIENT_SECRET:-}
+      ADMIN_GOOGLE_DOMAIN: ${ADMIN_GOOGLE_DOMAIN:-}
+      ADMIN_GOOGLE_STAFF_JSON: ${ADMIN_GOOGLE_STAFF_JSON:-}
+      GOOGLE_BOOKING_CLIENT_ID: ${GOOGLE_BOOKING_CLIENT_ID:-}
+      GOOGLE_BOOKING_CLIENT_SECRET: ${GOOGLE_BOOKING_CLIENT_SECRET:-}
+      APP_BASE_URL: ${APP_BASE_URL:-http://127.0.0.1:${BOOKING_HOST_PORT:-3050}}
+      ALLOWED_EMBED_ORIGINS: ${ALLOWED_EMBED_ORIGINS:-}
+      AGENCY_BRAND_NAME: ${AGENCY_BRAND_NAME:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      LLM_CONCIERGE_MODEL: ${LLM_CONCIERGE_MODEL:-}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+      LLM_MONTHLY_BUDGET_USD: ${LLM_MONTHLY_BUDGET_USD:-10}
+      LLM_MAX_REQUEST_COST_USD: ${LLM_MAX_REQUEST_COST_USD:-}
+    ports:
+      - "127.0.0.1:${BOOKING_HOST_PORT:-3050}:3000"
+    volumes:
+      - booking-data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok) process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+volumes:
+  booking-data:

@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Back Office · Travel Booking</title>
+  <link rel="stylesheet" href="/tripembed.css">
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <p class="tripembed-brand">
+        <span class="tripembed-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h10v10M7 17 17 7"/></svg>
+        </span>
+        tripembed.
+      </p>
+      <h1>Travel Booking Back Office</h1>
+    </header>
+    <form id="login" hidden>
+      <label>Admin access token <input id="token" type="password" required autocomplete="off"></label>
+      <button>Sign in</button>
+    </form>
+    <p id="workspace-login" hidden><a class="workspace-signin" href="/admin/login">Sign in with Google Workspace</a></p>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <div id="dashboard" hidden>
+      <div class="workspace-rail">
+        <nav class="section-nav" aria-label="Back office">
+          <a href="#bookings-panel" aria-current="location">Bookings</a>
+          <a href="#deposit-panel">Deposits</a>
+          <a href="#manual-booking-panel">Manual booking</a>
+          <a href="#operations-panel">Integrations</a>
+          <a href="#activity-panel">Recent activity</a>
+          <a href="#settings-panel">Settings</a>
+        </nav>
+        <div class="bar"><p id="identity"></p><button id="logout">Sign out</button></div>
+      </div>
+      <div class="workspace-content">
+      <section id="bookings-panel" aria-labelledby="bookings-title" tabindex="-1">
+        <h2 id="bookings-title">Bookings and exceptions</h2>
+        <p id="bookings-empty" hidden>No bookings yet. <a href="#manual-booking-panel">Enter a manual booking</a></p>
+        <ul id="bookings" role="list"></ul>
+        <form id="booking-action" hidden>
+          <div class="operation-field">
+            <label for="booking-id">Booking reference</label>
+            <select id="booking-id" required></select>
+          </div>
+          <div class="operation-field">
+            <label for="operation">Action</label>
+            <select id="operation">
+              <option value="reschedule">Reschedule or replace assignment</option>
+              <option value="cancel">Cancel booking</option>
+              <option value="refund/approve">Approve refund</option>
+              <option value="refund">Record completed refund</option>
+            </select>
+          </div>
+          <label id="operation-value-field"><span id="operation-value-label">Reason</span>
+            <input id="operation-value" maxlength="500">
+          </label>
+          <label id="departure-field">New departure (UTC ISO timestamp)
+            <input id="departure" placeholder="2030-01-31T06:00:00Z">
+          </label>
+          <label id="approve-refund-field" class="check-field" hidden><input id="approve-refund" type="checkbox"> Approve refund on cancellation</label>
+          <div class="booking-action-buttons">
+            <button>Apply action</button>
+            <button id="close-booking-action" type="button">Close</button>
+          </div>
+        </form>
+        <p class="action-status" role="status"></p>
+      </section>
+      <section id="deposit-panel" aria-labelledby="deposit-title" tabindex="-1"><h2 id="deposit-title">Record a verified bank deposit</h2>
+        <form id="deposit">
+          <label>Invoice number <input id="invoice-id" type="number" min="1" required></label>
+          <label>Payment reference <input id="payment-id" required maxlength="128"></label>
+          <label>Amount in minor units <input id="amount" type="number" min="1" required></label>
+          <label>Currency <input id="currency" minlength="3" maxlength="3" required></label>
+          <label>Verified receipt time (UTC) <input id="receipt" placeholder="2030-01-31T06:00:00Z" required></label>
+          <button>Record deposit</button>
+        </form>
+        <p class="action-status" role="status"></p>
+      </section>
+      <section id="manual-booking-panel" aria-labelledby="manual-booking-title" tabindex="-1"><h2 id="manual-booking-title">Enter a manual booking</h2>
+        <form id="manual-booking">
+          <label>Tour ID <input id="manual-tour" required maxlength="80"></label>
+          <label>Departure (UTC) <input id="manual-departure" required placeholder="2030-01-31T06:00:00Z"></label>
+          <label>Travellers <input id="manual-count" type="number" min="1" required></label>
+          <label>Guide language <input id="manual-language" required maxlength="80"></label>
+          <label>Guest name <input id="manual-name" required maxlength="160"></label>
+          <label>Guest email <input id="manual-email" type="email" required></label>
+          <label>Guest mobile number <input id="manual-mobile" type="tel" autocomplete="tel" required maxlength="40"
+            placeholder="Include country code"></label>
+          <label>Pickup location (optional) <input id="manual-pickup" maxlength="300"></label>
+          <label class="check-field"><input id="manual-consent" type="checkbox" required> Guest accepted the quoted terms</label>
+          <button>Reserve tour</button>
+        </form>
+        <p class="action-status" role="status"></p>
+      </section>
+      <section id="operations-panel" aria-labelledby="operations-title" tabindex="-1">
+        <h2 id="operations-title">Integrations</h2>
+        <div class="panels">
+          <section><h3>Google Sheets</h3><p id="snapshot"></p><button id="refresh">Refresh catalogue</button><p class="action-status" role="status"></p></section>
+          <section><h3>Google Calendar</h3><p id="resource-count"></p><button id="calendars">Check calendar access</button><p class="action-status" role="status"></p><ul id="checks"></ul></section>
+          <section><h3>Calendar jobs</h3><button id="retry">Retry pending jobs</button><p class="action-status" role="status"></p></section>
+        </div>
+      </section>
+      <section id="activity-panel" aria-labelledby="activity-title" tabindex="-1"><h2 id="activity-title">Recent activity</h2><ul id="audit"></ul><p id="audit-empty" hidden>No recent activity.</p></section>
+      <section id="settings-panel" class="settings" aria-labelledby="settings-title" tabindex="-1" hidden>
+        <h2 id="settings-title">Settings</h2>
+        <details id="appearance-panel" class="settings-panel" hidden>
+          <summary><h3>Booking site appearance</h3></summary>
+          <form id="appearance" class="settings-panel-body">
+            <label>Default website language <select id="site-language"></select></label>
+            <label>Body font <select id="body-font"></select></label>
+            <label>Heading font <select id="heading-font"></select></label>
+            <label>Page background <input id="colour-background" type="color"></label>
+            <label>Card background <input id="colour-surface" type="color"></label>
+            <label>Text colour <input id="colour-text" type="color"></label>
+            <label>Button colour <input id="colour-accent" type="color"></label>
+            <label>Heading language <select id="heading-language"></select></label>
+            <label>Booking heading <input id="booking-heading" maxlength="90" placeholder="Use the built-in heading" dir="auto"></label>
+            <div class="appearance-actions"><button>Save appearance</button> <a href="/book" target="_blank" rel="noopener">Open booking page</a></div>
+            <p id="appearance-status" role="status" aria-live="polite"></p>
+          </form>
+        </details>
+        <details id="invoice-settings-panel" class="settings-panel" hidden>
+          <summary><h3>Invoice settings</h3></summary>
+          <form id="invoice-settings" class="settings-panel-body">
+            <label>Invoice currency <select id="invoice-currency"></select></label>
+            <label id="invoice-rate-field" hidden><span id="invoice-rate-label">Exchange rate</span>
+              <input id="invoice-rate" type="text" inputmode="decimal" maxlength="21" placeholder="0.000062">
+            </label>
+            <div class="invoice-wide invoice-logo-options">
+              <label>Invoice logo <input id="invoice-logo" type="file" accept="image/png,image/jpeg" aria-describedby="invoice-logo-status"></label>
+              <p id="invoice-logo-status" role="status"></p>
+              <button type="button" id="invoice-logo-remove">Remove logo</button>
+            </div>
+            <fieldset class="invoice-wide">
+              <legend>Invoice sections</legend>
+              <p>Choose which sections to show. Use Up and Down to change their order.</p>
+              <ol id="invoice-sections"></ol>
+              <div hidden>
+                <div id="invoice-section-header" class="invoice-section-fields" hidden>
+                  <label>Header text <textarea id="invoice-header" rows="2" maxlength="240" dir="auto"></textarea></label>
+                </div>
+                <div id="invoice-section-issuer" class="invoice-section-fields" hidden>
+                  <label>Issuer name <input id="invoice-issuer-name" maxlength="140" placeholder="Use agency name" dir="auto"></label>
+                  <label>Issuer details <textarea id="invoice-issuer-details" rows="3" maxlength="700" placeholder="Use agency billing details" dir="auto"></textarea></label>
+                </div>
+                <div id="invoice-section-taxes" class="invoice-section-fields" hidden>
+                  <label>Tax name <input id="invoice-tax-name" maxlength="60" placeholder="Tax" dir="auto"></label>
+                  <label>Tax already included in tour prices (%) <input id="invoice-tax" type="number" min="0" max="100" step="0.01" required></label>
+                </div>
+                <div id="invoice-section-payment" class="invoice-section-fields" hidden>
+                  <label>Payment instructions <textarea id="invoice-payment-instructions" rows="3" maxlength="1200" placeholder="Use the agency's default instructions" dir="auto"></textarea></label>
+                  <label>Additional invoice terms <textarea id="invoice-additional-terms" rows="3" maxlength="1200" placeholder="Add to the terms accepted at booking" dir="auto"></textarea></label>
+                </div>
+                <div id="invoice-section-footer" class="invoice-section-fields" hidden>
+                  <label>Footer text <textarea id="invoice-footer" rows="2" maxlength="400" dir="auto"></textarea></label>
+                </div>
+              </div>
+            </fieldset>
+            <div class="invoice-wide appearance-actions">
+              <button id="invoice-save">Save invoice settings</button>
+              <button id="invoice-preview" type="button">Download preview</button>
+            </div>
+            <p class="invoice-wide" id="invoice-status" role="status" aria-live="polite"></p>
+          </form>
+        </details>
+        <details id="integration-settings-panel" class="settings-panel" hidden>
+          <summary><h3>Connection settings</h3></summary>
+          <div class="settings-panel-body">
+          <form id="concierge-settings">
+            <h3>OpenRouter concierge</h3>
+            <label><input type="checkbox" id="concierge-enabled"> Enable the concierge on the booking site</label>
+            <label>OpenRouter API key <input type="password" id="openrouter-key" maxlength="512" autocomplete="new-password"></label>
+            <label>Model ID <input id="openrouter-model" maxlength="150" placeholder="provider/model"></label>
+            <label>Fallback model ID (optional) <input id="openrouter-fallback" maxlength="150"></label>
+            <label>Monthly budget (USD) <input id="openrouter-budget" type="number" min="0.000001" max="10000" step="any" required></label>
+            <label>Maximum cost per request (USD) <input id="openrouter-request-cost" type="number" min="0.000001" max="10000" step="any" required></label>
+            <div><button>Save concierge settings</button></div>
+            <p id="concierge-settings-status" role="status"></p>
+            <p id="openrouter-last-result" hidden></p>
+          </form>
+          <form id="google-account-settings" hidden>
+            <h3>Google Sheets and Calendar</h3>
+            <label>Spreadsheet link or ID <input id="google-account-sheet" maxlength="600" required></label>
+            <label>Booking calendar ID (optional) <input id="google-account-calendar" maxlength="320" placeholder="Your primary calendar"></label>
+            <div><button id="google-account-submit">Connect Google account</button></div>
+            <p id="google-account-status" role="status"></p>
+          </form>
+          <form id="google-settings">
+            <h3>Google Sheets and Calendar service account</h3>
+            <label>Spreadsheet ID <input id="integration-sheet" maxlength="150" required></label>
+            <label>Workspace scheduling email (optional) <input id="integration-google-delegate" type="email" maxlength="254"></label>
+            <label>Google service-account JSON <input id="integration-google-credentials" type="file" accept=".json,application/json" aria-describedby="google-key-state"></label>
+            <p id="google-key-state"></p>
+            <div><button>Check and save Google connection</button></div>
+            <p id="google-settings-status" role="status"></p>
+          </form>
+          </div>
+        </details>
+      </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,11 @@
+node_modules/
+.npm-cache/
+data/
+.env
+.env.*
+!.env.example
+.test-data/
+dist/
+travelagent.txt
+outputs/
+brag-output/
