@@ -29,8 +29,15 @@ const sheets = new MockSheets();
 const engine = new BookingEngine(calendar, { clock: () => now });
 const catalogue = sampleCatalogue();
 const guide = catalogue.resources.find(resource => resource.role === 'guide')!;
+const driver = catalogue.resources.find(resource => resource.role === 'driver')!;
 guide.languages = ['English'];
 catalogue.resources.push({ ...guide, id: 'G002', calendar_id: 'indonesian-guide', languages: ['Indonesian'] });
+const bogorTour = { ...catalogue.tours[0], tour_id: 'T003', name: 'Bogor Botanic Garden', name_id: 'Kebun Raya Bogor', region: 'Bogor' };
+catalogue.tours.push(bogorTour);
+catalogue.prices.push({ ...catalogue.prices[0], tour_id: 'T003', rule_id: 'R003' });
+catalogue.vehicles.push({ ...catalogue.vehicles[0], id: 'V002', region: 'Bogor' });
+catalogue.resources.push({ ...driver, id: 'D002', vehicle_id: 'V002', calendar_id: 'bogor-driver', region: 'Bogor' },
+  { ...guide, id: 'G003', calendar_id: 'bogor-guide', region: 'Bogor' });
 sheets.data = catalogue;
 await engine.refresh(sheets);
 await calendar.createProvisional('indonesian-guide', { id: 'indonesian-guide-unavailable',
@@ -42,6 +49,10 @@ let useManagedConcierge = false;
 const app = createApp(engine, undefined, false, {
   token: operator, actor: 'test', mode: 'mock', sheets, identity: async () => 'Test identity', integrations,
   calendarAccess: async () => ({ readable: true, writable: true }),
+  checkMail: async candidate => {
+    assert.equal(candidate.host, candidate.protocol + '.example.test');
+    assert.equal(candidate.password, 'synthetic-mail-password');
+  },
   checkGoogle: async candidate => {
     assert.equal(candidate.spreadsheetId, 'browser-test-sheet');
     assert.equal(candidate.credentials.client_email, 'booking-test@example.test');
@@ -115,11 +126,57 @@ try {
   await mobile.getByRole('heading', { name: 'Book a private tour' }).waitFor();
   await mobile.goto(engineOrigin + '/book?tour_id=T002');
   assert.equal(await mobile.getByLabel('Tour', { exact: true }).inputValue(), 'T002');
+  const region = mobile.getByLabel('Region', { exact: true });
+  const tour = mobile.getByLabel('Tour', { exact: true });
+  assert.equal(await region.inputValue(), 'Bali');
+  assert.deepEqual(await region.locator('option').allTextContents(), ['All regions', 'Bali', 'Bogor']);
+  await mobile.getByLabel('Departure month').fill('2030-02');
+  await mobile.getByRole('button', { name: 'Check availability' }).click();
+  const availableDates = mobile.getByRole('heading', { name: 'Available dates' });
+  await availableDates.waitFor();
+  await region.selectOption('Bogor');
+  assert.equal(await tour.inputValue(), 'T003');
+  assert.deepEqual(await tour.locator('option').allTextContents(), ['Bogor Botanic Garden']);
+  assert.equal(await availableDates.isVisible(), false);
+  await region.selectOption('');
+  assert.equal(await tour.inputValue(), 'T003');
+  assert.equal(await tour.locator('option').count(), 3);
+  await mobile.goto(engineOrigin + '/book?tour_id=T003');
+  await tour.waitFor();
+  assert.equal(await region.inputValue(), 'Bogor');
+  assert.equal(await tour.inputValue(), 'T003');
   assert.ok(await mobile.locator('body').evaluate(body => body.scrollWidth <= innerWidth));
   await mobile.goto(engineOrigin + '/admin');
   await mobile.getByLabel('Admin access token').fill(operator);
   await mobile.getByRole('button', { name: 'Sign in' }).click();
   await mobile.getByText('Mobile +12025550143', { exact: false }).waitFor();
+  const cataloguePreview = await browser.newPage();
+  const previewRegion = cataloguePreview.getByLabel('Region', { exact: true });
+  const refreshCatalogue = mobile.getByRole('button', { name: 'Refresh catalogue' });
+  await mobile.getByRole('link', { name: 'Integrations', exact: true }).click();
+  for (const active of [false, true]) {
+    bogorTour.active = active;
+    await refreshCatalogue.click();
+    await mobile.getByText('Catalogue refreshed.', { exact: true }).waitFor();
+    await cataloguePreview.goto(engineOrigin + '/book');
+    await previewRegion.waitFor();
+    assert.deepEqual(await previewRegion.locator('option').allTextContents(),
+      active ? ['All regions', 'Bali', 'Bogor'] : ['All regions', 'Bali']);
+  }
+  await cataloguePreview.close();
+  const reference = invoice.suggestedFilename().replace(/\.pdf$/, '');
+  await mobile.getByText('Invoice ' + reference, { exact: false }).waitFor();
+  const deposit = mobile.locator('#deposit-panel');
+  await mobile.getByRole('link', { name: 'Deposits', exact: true }).click();
+  await deposit.getByLabel('Invoice number').fill(reference);
+  await deposit.getByLabel('Payment reference').fill('browser-bank-receipt');
+  const issued = engine.operations()[0].invoice!;
+  await deposit.getByLabel('Amount in minor units').fill(String(issued.amount));
+  await deposit.getByLabel('Currency').fill(issued.currency);
+  await deposit.getByLabel('Verified receipt time (UTC)').fill(new Date(now).toISOString());
+  await deposit.getByRole('button', { name: 'Record deposit' }).click();
+  await deposit.getByText('Action recorded.', { exact: true }).waitFor();
+  assert.equal(engine.operations()[0].deposit_status, 'TIMELY');
   const manage = mobile.getByRole('button', { name: /^Manage / });
   assert.equal(await manage.getAttribute('aria-expanded'), 'false');
   await manage.click();
@@ -316,6 +373,34 @@ try {
   await settings.getByRole('button', { name: 'Check and save Google connection' }).click();
   await settings.getByText('Google connection saved. Restart the app to apply it.', { exact: true }).waitFor();
   assert.equal(integrations.activeGoogle, undefined);
+
+  const smtp = settings.locator('#smtp-settings');
+  await smtp.getByLabel('Send booking emails and deposit invoices').check();
+  await smtp.getByLabel('Server hostname').fill('smtp.example.test');
+  await smtp.getByLabel('Encryption').selectOption('tls');
+  assert.equal(await smtp.getByLabel('Port').inputValue(), '465');
+  await smtp.getByLabel('Username').fill('bookings@example.test');
+  const password = smtp.getByLabel('Password or app password');
+  await password.fill('synthetic-mail-password');
+  await smtp.getByLabel('From email address').fill('bookings@example.test');
+  await smtp.getByRole('button', { name: 'Check and save SMTP' }).click();
+  await smtp.getByText('SMTP connection verified and saved.', { exact: true }).waitFor();
+  assert.equal(await password.inputValue(), '');
+  assert.equal(integrations.smtp()?.connection.port, 465);
+
+  const imap = settings.locator('#imap-settings');
+  await imap.getByLabel('Enable IMAP connection').check();
+  await imap.getByLabel('Server hostname').fill('imap.example.test');
+  await imap.getByLabel('Username').fill('bookings@example.test');
+  await imap.getByLabel('Password or app password').fill('synthetic-mail-password');
+  await imap.getByRole('button', { name: 'Check and save IMAP' }).click();
+  await imap.getByText('IMAP connection verified and saved.', { exact: true }).waitFor();
+  assert.equal(integrations.summary().mail.imap.enabled, true);
+  await smtp.getByLabel('Send booking emails and deposit invoices').uncheck();
+  await smtp.getByRole('button', { name: 'Save SMTP', exact: true }).click();
+  await smtp.getByText('SMTP disabled.', { exact: true }).waitFor();
+  assert.equal(integrations.smtp(), undefined);
+
   await visitor.goto(engineOrigin + '/book');
   await visitor.getByLabel('Tour', { exact: true }).waitFor();
   assert.equal(await visitor.getByRole('button', { name: /ask.*concierge/i }).count(), 0);

@@ -7,17 +7,20 @@ import { z } from 'zod';
 import { contrast, defaultAppearance, siteFonts, siteLanguages } from './appearance.ts';
 import { registerAdminOidc } from './admin-oidc-routes.ts';
 import type { AdminOidc, AdminRole } from './admin-oidc.ts';
-import { renderInvoice, validateInvoiceLogo, type InvoiceIssuer } from './invoice.ts';
+import { invoiceNumber, parseInvoiceNumber, renderInvoice, validateInvoiceLogo, type InvoiceIssuer } from './invoice.ts';
 import { invoiceAmounts, invoiceCurrencies, invoiceSections, invoiceSettingsInput, invoiceTemplate,
   maxInvoiceSettingsBody, minorDigits, requiredInvoiceSections, type InvoiceSettings } from './invoice-settings.ts';
 
 import { conciergeInput, googleInput, type IntegrationSettings } from './integration-settings.ts';
-import type { GoogleAccountDraft, GoogleAccountLogin, GoogleAccountOAuth } from './google-agency.ts';
+import { mailInput, type MailConnection, type MailProtocol } from './mail-connection.ts';
+import type { GoogleAccountConnection, GoogleAccountDraft, GoogleAccountLogin, GoogleAccountOAuth } from './google-agency.ts';
 
 export type AdminConfig = {
   integrations?: IntegrationSettings;
   googleAccountOAuth?: Pick<GoogleAccountOAuth, 'callback' | 'begin' | 'finish'>;
+  activateGoogleAccount?: (connection: GoogleAccountConnection) => Promise<void>;
   checkGoogle?: Parameters<IntegrationSettings['saveGoogle']>[1];
+  checkMail?: (connection: MailConnection) => Promise<void>;
   token?: string;
   actor?: string;
   identities?: AdminIdentity[];
@@ -29,13 +32,16 @@ export type AdminConfig = {
 };
 export type AdminIdentity = { actor: string; token: string; role: AdminRole };
 
-const receiptInput = z.object({
+const receiptFields = {
   payment_id: z.string().min(1).max(128),
-  invoice_id: z.number().int().positive(),
   amount: z.number().int().positive(),
   currency: z.string().regex(/^[A-Z]{3}$/),
   received_at: z.string(),
-}).strict();
+};
+const receiptInput = z.union([
+  z.object({ ...receiptFields, invoice_id: z.number().int().positive() }).strict(),
+  z.object({ ...receiptFields, invoice_number: z.string().trim().max(20) }).strict(),
+]);
 
 const colour = z.string().regex(/^#[0-9a-f]{6}$/i);
 const heading = z.string().trim().max(90);
@@ -57,7 +63,8 @@ function authorize(request: FastifyRequest, identities: AdminIdentity[]): AdminI
   throw new BookingError(401, 'Invalid admin access token');
 }
 
-export function registerAdmin(app: FastifyInstance, engine: BookingEngine, config: AdminConfig, invoiceIssuer?: InvoiceIssuer): void {
+export function registerAdmin(app: FastifyInstance, engine: () => BookingEngine, config: AdminConfig,
+  invoiceIssuer: () => InvoiceIssuer | undefined, previousMock: () => BookingEngine | undefined): void {
   app.addHook('onSend', async (request, reply, payload) => {
     if (request.url.startsWith('/admin') || request.url.startsWith('/api/v1/admin')) {
       reply.header('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
@@ -70,7 +77,7 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
   const accounts: AdminIdentity[] = config.token
     ? [...identities, { token: config.token, role: 'admin', actor: config.actor ?? 'agency-admin' }] : identities;
   const signedIn = new WeakMap<FastifyRequest, { actor: string; role: AdminRole }>();
-  const workspace = config.oidc && registerAdminOidc(app, engine, config.oidc);
+  const workspace = config.oidc && registerAdminOidc(app, engine(), config.oidc);
   if (!workspace) app.get('/api/v1/admin/auth', async () => ({ mode: 'token', authenticated: false }));
   function identityFor(request: FastifyRequest) {
     let identity = signedIn.get(request);
@@ -90,7 +97,7 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
   async function checkedInvoiceSettings(body: unknown): Promise<InvoiceSettings> {
     const parsed = invoiceSettingsInput.safeParse(body);
     if (!parsed.success) throw new BookingError(400, 'Check the invoice settings, section order and exchange rate');
-    const sourceCurrency = engine.invoiceReferenceCurrency();
+    const sourceCurrency = engine().invoiceReferenceCurrency();
     if (parsed.data.currency && !sourceCurrency) throw new BookingError(409, 'Load the tour catalogue before setting an invoice currency');
     if (parsed.data.currency && parsed.data.sourceCurrency !== sourceCurrency) {
       throw new BookingError(409, 'The tour currency changed. Reload invoice settings before entering the exchange rate');
@@ -108,12 +115,13 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
       .send(readFileSync(new URL('../public/' + file, import.meta.url))));
   }
   const oauth = config.googleAccountOAuth;
+  const activateGoogleAccount = config.activateGoogleAccount;
   const pendingGoogle = new Map<string, { actor: string; draft: GoogleAccountDraft; attempt: GoogleAccountLogin; expires: number }>();
   const ticketName = oauth?.callback.protocol === 'https:' ? '__Secure-travel_google_connect' : 'travel_google_connect';
   const ticketCookie = (ticket: string, seconds: number) => ticketName + '=' + ticket
     + '; Path=/admin/google-connection/callback; HttpOnly; SameSite=Lax; Max-Age=' + seconds
     + (oauth?.callback.protocol === 'https:' ? '; Secure' : '');
-  if (oauth && config.integrations) app.get('/admin/google-connection/callback', async (request, reply) => {
+  if (oauth && activateGoogleAccount && config.integrations) app.get('/admin/google-connection/callback', async (request, reply) => {
     reply.header('Referrer-Policy', 'no-referrer');
     reply.header('Set-Cookie', ticketCookie('', 0));
     const ticket = request.headers.cookie?.split(';').map(part => part.trim())
@@ -126,11 +134,11 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
     pendingGoogle.delete(ticket!);
     try {
       const connection = await oauth.finish(query.data.code, pending.attempt, pending.draft);
-      config.integrations!.saveGoogleAccount(connection);
-      engine.audit(pending.actor, 'Google account connected', 'restart required');
+      await activateGoogleAccount(connection);
+      engine().audit(pending.actor, 'Google account connected', 'catalogue active');
       return reply.redirect('/admin?google=connected');
     } catch {
-      engine.audit(pending.actor, 'Google account connection failed', 'configuration retained');
+      engine().audit(pending.actor, 'Google account connection failed', 'configuration retained');
       return reply.redirect('/admin?google=failed');
     }
   });
@@ -141,7 +149,7 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
     });
     routes.get('/appearance', async request => ({
       canEdit: identityFor(request).role === 'admin',
-      appearance: engine.siteAppearance() ?? defaultAppearance,
+      appearance: engine().siteAppearance() ?? defaultAppearance,
       fonts: siteFonts,
       languages: siteLanguages,
     }));
@@ -153,18 +161,19 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
       if (contrast(text, background) < 4.5 || contrast(text, surface) < 4.5) {
         throw new BookingError(400, 'Text colour must have at least 4.5:1 contrast on both backgrounds.');
       }
-      engine.saveSiteAppearance(parsed.data, actor);
+      engine().saveSiteAppearance(parsed.data, actor);
       return { appearance: parsed.data };
     });
     routes.get('/invoice-settings', async request => ({
       canEdit: identityFor(request).role === 'admin',
-      settings: engine.invoiceConfiguration(), referenceCurrency: engine.invoiceReferenceCurrency(),
+      settings: engine().invoiceConfiguration(), referenceCurrency: engine().invoiceReferenceCurrency(),
       sections: invoiceSections, required: requiredInvoiceSections, currencies: invoiceCurrencies,
     }));
     routes.put('/invoice-settings', { bodyLimit: maxInvoiceSettingsBody }, async request => {
       const actor = principal(request, 'admin');
+      const current = engine();
       const settings = await checkedInvoiceSettings(request.body);
-      engine.saveInvoiceConfiguration(settings, actor);
+      current.saveInvoiceConfiguration(settings, actor);
       return { settings };
     });
     routes.post('/invoice-settings/preview', { bodyLimit: maxInvoiceSettingsBody }, async (request, reply) => {
@@ -184,12 +193,36 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
         departure: date, deadline: date, timezone: 'UTC', tour: 'Private island tour',
         terms: 'Sample terms for this preview.', customer: { name: 'Sample Customer', email: 'guest@example.test' },
         payable: true, invoiceAmounts: amounts, template: invoiceTemplate(settings),
-      }, invoiceIssuer ?? { name: 'Example Travel', billing: '', instructions: 'Sample payment instructions.' });
+      }, invoiceIssuer() ?? { name: 'Example Travel', billing: '', instructions: 'Sample payment instructions.' });
       return reply.type('application/pdf').header('Content-Disposition', 'attachment; filename="invoice-preview.pdf"').send(Buffer.from(pdf));
     });
     routes.get('/integration-settings', async request => {
       if (!config.integrations || identityFor(request).role !== 'admin') return { canEdit: false };
-      return { canEdit: true, googleAccountAvailable: Boolean(oauth) && !config.integrations.activeGoogle, ...config.integrations.summary() };
+      return { canEdit: true, mailAvailable: Boolean(config.checkMail),
+        googleAccountAvailable: Boolean(oauth && activateGoogleAccount) && !config.integrations.activeGoogle,
+        ...config.integrations.summary() };
+    });
+    const checkingMail = new Set<MailProtocol>();
+    routes.put('/integration-settings/mail', async request => {
+      const actor = principal(request, 'admin');
+      if (!config.integrations || !config.checkMail) throw new BookingError(404, 'Mail settings are unavailable');
+      const parsed = mailInput.safeParse(request.body);
+      if (!parsed.success) throw new BookingError(400, 'Check the mail server hostname, port, encryption and account details');
+      const protocol = parsed.data.enabled ? parsed.data.connection.protocol : parsed.data.protocol;
+      const name = protocol.toUpperCase();
+      if (checkingMail.has(protocol)) throw new BookingError(409, 'A connection check is already running for ' + name);
+      checkingMail.add(protocol);
+      try {
+        await config.integrations.saveMail(parsed.data, config.checkMail);
+        engine().audit(actor, name + ' settings saved', parsed.data.enabled ? 'connection verified' : 'disabled');
+        return config.integrations.summary();
+      } catch (error) {
+        engine().audit(actor, name + ' settings not saved', 'previous settings retained');
+        if (error instanceof BookingError) throw error;
+        throw new BookingError(503, 'Could not verify the ' + name + ' connection. Check the server details and password.');
+      } finally {
+        checkingMail.delete(protocol);
+      }
     });
     routes.put('/integration-settings/concierge', async request => {
       const actor = principal(request, 'admin');
@@ -197,12 +230,12 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
       const parsed = conciergeInput.safeParse(request.body);
       if (!parsed.success) throw new BookingError(400, 'Check the model ID and OpenRouter budget settings');
       config.integrations.saveConcierge(parsed.data);
-      engine.audit(actor, 'Concierge configuration saved', parsed.data.enabled ? 'enabled' : 'disabled');
+      engine().audit(actor, 'Concierge configuration saved', parsed.data.enabled ? 'enabled' : 'disabled');
       return config.integrations.summary();
     });
     routes.post('/integration-settings/google-account', async (request, reply) => {
       const actor = principal(request, 'admin');
-      if (!oauth || !config.integrations) throw new BookingError(404, 'Google account sign-in is unavailable');
+      if (!oauth || !activateGoogleAccount || !config.integrations) throw new BookingError(404, 'Google account sign-in is unavailable');
       const parsed = z.object({
         spreadsheetId: z.string().trim().regex(/^[A-Za-z0-9_-]{10,150}$/),
         calendarId: z.string().trim().min(1).max(320).regex(/^\S+$/),
@@ -226,10 +259,10 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
       checkingGoogle = true;
       try {
         await config.integrations.saveGoogle(parsed.data, config.checkGoogle);
-        engine.audit(actor, 'Google connection configuration saved', 'restart required');
+        engine().audit(actor, 'Google connection configuration saved', 'restart required');
         return config.integrations.summary();
       } catch (error) {
-        engine.audit(actor, 'Google connection check failed', 'configuration retained');
+        engine().audit(actor, 'Google connection check failed', 'configuration retained');
         if (error instanceof BookingError) throw error;
         throw new BookingError(503, 'Google connection could not be verified. Check the service account and API access');
       } finally {
@@ -237,53 +270,67 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
       }
     });
     routes.get('/integrations', async () => {
-      const { resources, ...snapshot } = engine.integrationSnapshot();
+      const current = engine();
+      const { resources, ...snapshot } = current.integrationSnapshot();
       return {
         mode: config.mode, identity: await config.identity().catch(() => null), snapshot,
-        calendarInvitationsEnabled: engine.calendarInvitationsEnabled,
+        calendarInvitationsEnabled: current.calendarInvitationsEnabled,
         resources: resources.map(({ id, role }) => ({ id, role })),
-        checks: engine.connectionChecks(), audit: engine.recentAudit(),
+        checks: current.connectionChecks(), audit: current.recentAudit(),
       };
     });
     routes.post('/integrations/sheets/refresh', async request => {
       const actor = principal(request);
+      const current = engine();
       try {
-        const revision = await engine.refresh(config.sheets);
-        engine.audit(actor, 'Sheets refresh', 'success');
+        const revision = await current.refresh(config.sheets);
+        current.audit(actor, 'Sheets refresh', 'success');
         return { revision };
       } catch {
-        engine.audit(actor, 'Sheets refresh', 'failed');
-        throw new BookingError(503, engine.calendarInvitationsEnabled
+        current.audit(actor, 'Sheets refresh', 'failed');
+        throw new BookingError(503, current.calendarInvitationsEnabled
           ? 'Sheets refresh failed. Check spreadsheet access, unavailable date formats and email addresses for active drivers and guides'
           : 'Sheets refresh failed. Check spreadsheet access, required columns and unavailable date formats');
       }
     });
     routes.post('/integrations/calendars/check', async request => {
       const actor = principal(request);
-      const { resources } = engine.integrationSnapshot();
+      const current = engine();
+      const calendarAccess = config.calendarAccess;
+      const { resources } = current.integrationSnapshot();
       const checks = [];
       for (const { id, role, calendar_id } of resources) {
-        const access = await config.calendarAccess(calendar_id).catch(() => ({ readable: false, writable: false }));
-        engine.recordCheck('calendar:' + id, access.writable ? 'read and write' : access.readable ? 'read only' : 'access unavailable', access.writable);
+        const access = await calendarAccess(calendar_id).catch(() => ({ readable: false, writable: false }));
+        current.recordCheck('calendar:' + id, access.writable ? 'read and write' : access.readable ? 'read only' : 'access unavailable', access.writable);
         checks.push({ id, role, ...access });
       }
-      engine.audit(actor, 'Calendar permission check', checks.length && checks.every(check => check.writable) ? 'success' : 'needs attention');
+      current.audit(actor, 'Calendar permission check', checks.length && checks.every(check => check.writable) ? 'success' : 'needs attention');
       return { checks };
     });
     routes.post('/integrations/queue/retry', async request => {
-      const queued = engine.retryJobs();
-      engine.audit(principal(request), 'Retry pending calendar jobs', String(queued));
+      const current = engine();
+      const queued = current.retryJobs();
+      current.audit(principal(request), 'Retry pending calendar jobs', String(queued));
       return { queued };
     });
     routes.post('/payments/reconcile', async request => {
       const parsed = receiptInput.safeParse(request.body);
       if (!parsed.success) throw new BookingError(400, 'Invalid receipt');
-      const receipt = { ...parsed.data, payment_id: 'bank:' + parsed.data.payment_id };
-      const booking = engine.recordPayment(receipt);
-      engine.audit(principal(request), 'Bank deposit reconciled', 'Invoice ' + receipt.invoice_id + ' · ' + booking.deposit_status);
+      const invoiceId = 'invoice_number' in parsed.data ? parseInvoiceNumber(parsed.data.invoice_number) : parsed.data.invoice_id;
+      if (invoiceId === undefined) throw new BookingError(400, 'Enter the invoice number shown on the PDF, such as DEP-000001');
+      const { payment_id, amount, currency, received_at } = parsed.data;
+      const receipt = { invoice_id: invoiceId, payment_id: 'bank:' + payment_id, amount, currency, received_at };
+      const current = engine();
+      const booking = current.recordPayment(receipt);
+      current.audit(principal(request), 'Bank deposit reconciled', 'Invoice ' + invoiceNumber(invoiceId) + ' · ' + booking.deposit_status);
       return booking;
     });
-    routes.get('/bookings', async request => ({ bookings: engine.operations(identityFor(request).role !== 'observer') }));
+    routes.get('/bookings', async request => {
+      const includeMobile = identityFor(request).role !== 'observer';
+      const bookings = engine().operations(includeMobile);
+      const mockBookings = previousMock()?.operations(includeMobile) ?? [];
+      return { bookings: [...bookings, ...mockBookings.map(booking => ({ ...booking, archivedMock: true }))] };
+    });
     routes.post('/bookings', async request => {
       const parsed = z.object({
         tour_id: z.string().min(1).max(80), departure: z.string(), guest_count: z.number().int().min(1).max(1000),
@@ -293,28 +340,30 @@ export function registerAdmin(app: FastifyInstance, engine: BookingEngine, confi
       }).strict().safeParse(request.body);
       if (!parsed.success) throw new BookingError(400, 'Enter guest details, a departure and explicit acceptance');
       const { tour_id, departure, guest_count, guide_language, customer } = parsed.data;
-      const quote = await engine.createQuote({ tour_id, departure, guest_count, guide_language });
-      const booking = await engine.accept(quote.quote_token, customer);
-      engine.audit(principal(request), 'Manual booking created', booking.id);
+      const current = engine();
+      const quote = await current.createQuote({ tour_id, departure, guest_count, guide_language });
+      if (current !== engine()) throw new BookingError(409, 'The catalogue connection changed. Retry the booking');
+      const booking = await current.accept(quote.quote_token, customer);
+      current.audit(principal(request), 'Manual booking created', booking.id);
       return booking;
     });
     routes.post<{ Params: { id: string } }>('/bookings/:id/cancel', async request => {
       const parsed = z.object({ reason: z.string().trim().min(1).max(500), approve_refund: z.boolean() }).strict().safeParse(request.body);
       if (!parsed.success) throw new BookingError(400, 'Enter a cancellation reason and refund decision');
-      return engine.cancelBooking(request.params.id, principal(request, parsed.data.approve_refund ? 'admin' : 'operator'),
+      return engine().cancelBooking(request.params.id, principal(request, parsed.data.approve_refund ? 'admin' : 'operator'),
         parsed.data.reason, parsed.data.approve_refund);
     });
     routes.post<{ Params: { id: string } }>('/bookings/:id/refund', async request => {
       const parsed = z.object({ reference: z.string().trim().min(1).max(128) }).strict().safeParse(request.body);
       if (!parsed.success) throw new BookingError(400, 'Enter the verified refund reference');
-      return engine.recordRefund(request.params.id, principal(request, 'admin'), parsed.data.reference);
+      return engine().recordRefund(request.params.id, principal(request, 'admin'), parsed.data.reference);
     });
     routes.post<{ Params: { id: string } }>('/bookings/:id/refund/approve', async request =>
-      engine.approveRefund(request.params.id, principal(request, 'admin')));
+      engine().approveRefund(request.params.id, principal(request, 'admin')));
     routes.post<{ Params: { id: string } }>('/bookings/:id/reschedule', async request => {
       const parsed = z.object({ departure: z.string(), reason: z.string().trim().min(1).max(500) }).strict().safeParse(request.body);
       if (!parsed.success) throw new BookingError(400, 'Enter a departure and reason for the schedule change');
-      return engine.reschedule(request.params.id, parsed.data.departure, principal(request), parsed.data.reason);
+      return engine().reschedule(request.params.id, parsed.data.departure, principal(request), parsed.data.reason);
     });
   }, { prefix: '/api/v1/admin' });
 }

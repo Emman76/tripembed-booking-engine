@@ -63,8 +63,9 @@ function bookingRow(booking) {
   status.dataset.status = booking.status;
   status.textContent = bookingStatusLabels[booking.status] ?? booking.status;
   const details = [
+    booking.archivedMock && 'Archived test booking',
     booking.refund_status,
-    booking.invoice && 'Invoice ' + booking.invoice.id,
+    !booking.archivedMock && booking.invoice && 'Invoice ' + booking.invoice.number,
     booking.customer_mobile && 'Mobile ' + booking.customer_mobile,
     booking.calendar_invitation_status && {
       SENT: 'Calendar invitations requested', PENDING: 'Calendar invitations queued',
@@ -93,7 +94,8 @@ function bookingRow(booking) {
     syncBookingControls();
     at('operation').focus();
   });
-  row.append(summary, status, manage);
+  row.append(summary, status);
+  if (!booking.archivedMock) row.append(manage);
   return row;
 }
 
@@ -156,13 +158,14 @@ async function update() {
   at('bookings').replaceChildren(...operations.bookings.map(bookingRow));
   at('bookings-empty').hidden = Boolean(operations.bookings.length);
   const previous = at('booking-id').value;
-  at('booking-id').replaceChildren(...operations.bookings.map(booking => {
+  const manageable = operations.bookings.filter(booking => !booking.archivedMock);
+  at('booking-id').replaceChildren(...manageable.map(booking => {
     const option = document.createElement('option');
     option.value = booking.id;
     option.textContent = booking.tour + ' · ' + booking.id;
     return option;
   }));
-  if (previous && operations.bookings.some(booking => booking.id === previous)) at('booking-id').value = previous;
+  if (previous && manageable.some(booking => booking.id === previous)) at('booking-id').value = previous;
   else at('booking-action').hidden = true;
   syncBookingControls();
   at('audit').hidden = !data.audit.length;
@@ -210,9 +213,13 @@ async function openDashboard() {
 async function loadIntegrationSettings() {
   const response = await fetch('/api/v1/admin/integration-settings', { headers: staffHeaders() });
   if (!response.ok) throw new Error('Could not load connection settings');
-  const { canEdit, concierge, google, googleAccount, googleAccountAvailable } = await response.json();
+  const { canEdit, concierge, google, googleAccount, googleAccountAvailable, mailAvailable, mail } = await response.json();
   at('integration-settings-panel').hidden = !canEdit;
   if (!canEdit) return;
+  for (const protocol of ['smtp', 'imap']) {
+    at(protocol + '-settings').hidden = !mailAvailable;
+    if (mailAvailable) showMailConnection(protocol, mail[protocol]);
+  }
   at('concierge-enabled').checked = concierge.enabled;
   at('openrouter-model').value = concierge.model;
   at('openrouter-fallback').value = concierge.fallbackModel;
@@ -228,7 +235,7 @@ async function loadIntegrationSettings() {
     at('google-account-sheet').value = googleAccount.spreadsheetId;
     at('google-account-calendar').value = googleAccount.calendarId === 'primary' ? '' : googleAccount.calendarId;
     at('google-account-submit').textContent = 'Reconnect Google account';
-    at('google-account-status').textContent = (googleAccount.pendingRestart ? 'Restart the app to activate ' : 'Connected as ') + googleAccount.email + '.';
+    at('google-account-status').textContent = 'Connected as ' + googleAccount.email + '.';
   }
   const result = new URLSearchParams(location.search).get('google');
   if (result === 'failed') {
@@ -273,12 +280,12 @@ function showGoogleConnection(google) {
   at('google-settings-status').textContent = google.pendingRestart ? 'Google connection saved. Restart the app to apply it.' : '';
 }
 
-async function saveConnection(event, section, readDraft, showResult) {
+async function saveConnection(event, section, readDraft, showResult, progress) {
   event.preventDefault();
   const button = event.currentTarget.querySelector('button');
-  const status = at(section + '-settings-status');
+  const status = at(event.currentTarget.id + '-status');
   button.disabled = true;
-  status.textContent = section === 'google' ? 'Checking Sheet and calendar access…' : 'Saving…';
+  status.textContent = progress ?? (section === 'google' ? 'Checking Sheet and calendar access…' : 'Saving…');
   try {
     const body = await readDraft();
     const response = await fetch('/api/v1/admin/integration-settings/' + section, {
@@ -320,6 +327,47 @@ at('google-settings').onsubmit = event => saveConnection(event, 'google', async 
   at('integration-google-credentials').value = '';
   showGoogleConnection(result);
 });
+
+function mailFormRequirements(protocol) {
+  const field = name => at(protocol + '-' + name);
+  const enabled = field('enabled').checked;
+  for (const name of ['host', 'port', protocol === 'smtp' ? 'from' : 'username']) field(name).required = enabled;
+  at(protocol + '-settings').querySelector('button').textContent =
+    (enabled ? 'Check and save ' : 'Save ') + protocol.toUpperCase();
+}
+
+function showMailConnection(protocol, settings) {
+  const field = name => at(protocol + '-' + name);
+  field('enabled').checked = settings.enabled;
+  for (const name of ['host', 'port', 'security', 'username']) field(name).value = settings[name];
+  if (protocol === 'smtp') field('from').value = settings.from;
+  field('password').value = '';
+  field('password').placeholder = settings.hasPassword ? 'Password saved' : '';
+  field('password').setAttribute('aria-description', settings.hasPassword ? 'Leave blank to keep the password for the same login.' : '');
+  mailFormRequirements(protocol);
+}
+
+for (const protocol of ['smtp', 'imap']) {
+  const field = name => at(protocol + '-' + name);
+  const defaultPorts = protocol === 'smtp' ? { tls: 465, starttls: 587 } : { tls: 993, starttls: 143 };
+  field('enabled').onchange = () => mailFormRequirements(protocol);
+  field('security').onchange = () => {
+    const port = Number(field('port').value);
+    if (!port || Object.values(defaultPorts).includes(port)) field('port').value = defaultPorts[field('security').value];
+  };
+  at(protocol + '-settings').onsubmit = event => {
+    const enabled = field('enabled').checked;
+    const name = protocol.toUpperCase();
+    return saveConnection(event, 'mail', () => enabled ? {
+      enabled, connection: { protocol, host: field('host').value.trim(), port: Number(field('port').value),
+        security: field('security').value, username: field('username').value.trim(), password: field('password').value,
+        ...(protocol === 'smtp' && { from: field('from').value.trim() }) },
+    } : { enabled, protocol }, settings => {
+      showMailConnection(protocol, settings[protocol]);
+      at(protocol + '-settings-status').textContent = enabled ? name + ' connection verified and saved.' : name + ' disabled.';
+    }, enabled ? 'Checking ' + name + ' connection…' : 'Saving…');
+  };
+}
 
 function updateRateField() {
   const source = invoiceConfiguration.referenceCurrency;
@@ -657,7 +705,7 @@ bindForm('booking-action', () => {
   return operation('bookings/' + encodeURIComponent(at('booking-id').value) + '/' + method, data);
 });
 bindForm('deposit', () => operation('payments/reconcile', {
-  invoice_id: at('invoice-id').valueAsNumber, payment_id: at('payment-id').value,
+  invoice_number: at('invoice-id').value.trim(), payment_id: at('payment-id').value,
   amount: at('amount').valueAsNumber, currency: at('currency').value.toUpperCase(), received_at: at('receipt').value,
 }));
 bindForm('manual-booking', () => operation('bookings', {

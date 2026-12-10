@@ -97,6 +97,10 @@ button[aria-pressed="true"] { outline:2px solid var(--ink); outline-offset:2px; 
 .hosted-booking :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 .hosted-booking ::selection { background: var(--ink); color: var(--card); }
 .field { display: grid; align-content: start; gap: .38rem; min-width: 0; }
+.booking-location { display: grid; align-items: end; gap: .75rem; }
+@media (min-width: 32rem) {
+  .booking-location { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+}
 .tour-field-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: .15rem .75rem; }
 .tour-field-heading span { font-size: .875rem; }
 .booking-preferences { align-items: start; }

@@ -75,9 +75,20 @@ test('invoice settings apply to future quotes and preserve the issued logo and l
   const pdf = await app.inject({ url: '/api/v1/bookings/' + booking.id + '/invoice', headers: bearer(booking.booking_token) });
   assert.equal(pdf.statusCode, 200);
   assert.match(pdf.rawPayload.toString('latin1'), /\/Subtype\s*\/Image/);
-  const receipt = { payment_id: 'converted', invoice_id: invoice.id, amount: 2250, received_at: new Date(clock).toISOString() };
-  assert.throws(() => engine.recordPayment({ ...receipt, currency: 'IDR' }), { status: 409 });
-  engine.recordPayment({ ...receipt, currency: 'USD' });
+  const reconcile = (reference: { invoice_id: number } | { invoice_number: string }, currency = 'USD') => app.inject({
+    method: 'POST', url: '/api/v1/admin/payments/reconcile', headers,
+    payload: { ...reference, payment_id: 'converted', amount: 2250, currency, received_at: new Date(clock).toISOString() },
+  });
+  const number = engine.status(booking.id, booking.booking_token).invoice!.number;
+  assert.equal(number, 'DEP-000001');
+  assert.equal((await reconcile({ invoice_number: 'DEP-9007199254740992' })).statusCode, 400);
+  assert.equal((await reconcile({ invoice_number: number }, 'IDR')).statusCode, 409);
+  const paid = await reconcile({ invoice_number: number });
+  assert.equal(paid.statusCode, 200, paid.body);
+  assert.equal(paid.json().deposit_status, 'TIMELY');
+  const replay = await reconcile({ invoice_id: invoice.id });
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.equal(replay.json().deposit_status, 'TIMELY');
   await engine.runJobs();
   assert.equal(engine.status(booking.id, booking.booking_token).status, 'CONFIRMED');
 });

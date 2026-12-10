@@ -1,11 +1,8 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { BookingEngine } from './engine.ts';
 import { createApp } from './http.ts';
-import { MockCalendar, MockSheets } from './mock.ts';
+import { BookingRuntime } from './booking-runtime.ts';
 import { GoogleMcp } from './google-mcp.ts';
-import nodemailer from 'nodemailer';
 import { bookingEmail } from './mail.ts';
+import { smtpTransport, verifyMailConnection, type SmtpConnection } from './mail-connection.ts';
 import { z } from 'zod';
 import { configuredAdminOidc } from './admin-oidc.ts';
 import { IntegrationSettings } from './integration-settings.ts';
@@ -28,9 +25,16 @@ const maxRequestCost = Number(process.env.LLM_MAX_REQUEST_COST_USD);
 const legacyConcierge = openRouterKey && models.length && Number.isFinite(monthlyBudget) && monthlyBudget > 0
   && Number.isFinite(maxRequestCost) && maxRequestCost > 0
   ? { apiKey: openRouterKey, models, monthlyBudget, maxRequestCost } : undefined;
-const integrations = new IntegrationSettings(dataRoot, legacyConcierge,
-  credentialPath && spreadsheetId ? { credentialPath, spreadsheetId, delegateEmail: calendarDelegate } : undefined);
 const appBase = process.env.APP_BASE_URL;
+const smtpHost = process.env.SMTP_HOST;
+const smtpFrom = process.env.SMTP_FROM;
+const smtpPort = Number(process.env.SMTP_PORT ?? 587);
+const legacySmtp: SmtpConnection | undefined = smtpHost && smtpFrom && appBase ? {
+  protocol: 'smtp', host: smtpHost, port: smtpPort, from: smtpFrom, security: smtpPort === 465 ? 'tls' : 'starttls',
+  username: process.env.SMTP_USER ?? '', password: process.env.SMTP_PASSWORD,
+} : undefined;
+const integrations = new IntegrationSettings(dataRoot, legacyConcierge,
+  credentialPath && spreadsheetId ? { credentialPath, spreadsheetId, delegateEmail: calendarDelegate } : undefined, legacySmtp);
 const oauthId = process.env.GOOGLE_BOOKING_CLIENT_ID;
 const oauthSecret = process.env.GOOGLE_BOOKING_CLIENT_SECRET;
 const googleAccountOAuth = oauthId && oauthSecret && appBase ? new GoogleAccountOAuth(appBase, oauthId, oauthSecret) : undefined;
@@ -40,11 +44,8 @@ const settings = integrations.activeGoogle;
 const google = googleAccount ? googleAccountOAuth!.connect(googleAccount)
   : settings ? await GoogleMcp.connect('credentials' in settings ? settings.credentials : settings.credentialPath,
     settings.spreadsheetId, settings.delegateEmail) : undefined;
-const directory = join(dataRoot, google ? 'google' : '.');
-mkdirSync(directory, { recursive: true });
-const mockCalendar = google ? undefined : new MockCalendar(join(directory, 'mock-calendar.db'));
-const engine = new BookingEngine(google ?? mockCalendar!, { path: join(directory, 'booking.db') });
-const sheets = google ?? new MockSheets();
+const booking = new BookingRuntime(dataRoot, integrations, google,
+  googleAccountOAuth && (connection => googleAccountOAuth.connect(connection)));
 
 const token = google ? undefined : process.env.MOCK_OPERATOR_TOKEN;
 if (token && !/^[A-Za-z0-9_.-]{24,}$/.test(token)) throw new Error('MOCK_OPERATOR_TOKEN must be at least 24 bearer-safe characters');
@@ -68,15 +69,25 @@ const stripeSecret = process.env.PAYMENT_WEBHOOK_SECRET;
 if (stripeEnabled && (!stripeApiKey || !stripeSecret || !appBase || new URL(appBase).protocol !== 'https:')) {
   throw new Error('Stripe requires PAYMENT_API_KEY, PAYMENT_WEBHOOK_SECRET and an HTTPS APP_BASE_URL');
 }
-const invoiceIssuer = {
-  name: process.env.AGENCY_LEGAL_NAME ?? (google ? 'Travel Agency' : 'Sample Travel Agency'),
+const googleInvoiceIssuer = {
+  name: process.env.AGENCY_LEGAL_NAME ?? 'Travel Agency',
   billing: process.env.AGENCY_BILLING_DETAILS ?? '',
   instructions: process.env.BANK_TRANSFER_INSTRUCTIONS ?? (stripeEnabled ? 'Open the booking page to pay securely online.'
-    : google ? 'Contact the agency for payment instructions.' : 'Mock deposit only.'),
+    : 'Contact the agency for payment instructions.'),
 };
-const app = createApp(engine, token, true, adminOidc || adminToken || staff.data.length ? {
-  oidc: adminOidc, token: adminToken, actor: process.env.ADMIN_ACTOR ?? 'agency-admin', identities: staff.data, mode: google ? 'google' : 'mock',
-  sheets, identity: () => google?.identity() ?? Promise.resolve('Local mock'), integrations, googleAccountOAuth,
+const mockInvoiceIssuer = { ...googleInvoiceIssuer, name: process.env.AGENCY_LEGAL_NAME ?? 'Sample Travel Agency',
+  instructions: process.env.BANK_TRANSFER_INSTRUCTIONS ?? (stripeEnabled ? googleInvoiceIssuer.instructions : 'Mock deposit only.') };
+const invoiceIssuer = () => booking.currentBooking.google ? googleInvoiceIssuer : mockInvoiceIssuer;
+const app = createApp(booking, token, true, adminOidc || adminToken || staff.data.length ? {
+  oidc: adminOidc, token: adminToken, actor: process.env.ADMIN_ACTOR ?? 'agency-admin', identities: staff.data,
+  get mode() { return booking.currentBooking.google ? 'google' : 'mock'; },
+  get sheets() { return booking.currentBooking.sheets; },
+  identity: () => booking.currentBooking.google?.identity() ?? Promise.resolve('Local mock'), integrations, googleAccountOAuth,
+  activateGoogleAccount: connection => booking.activateGoogleAccount(connection),
+  checkMail: connection => {
+    if (connection.protocol === 'smtp' && !appBase) throw new BookingError(409, 'Set APP_BASE_URL before enabling invoice email');
+    return verifyMailConnection(connection);
+  },
   checkGoogle: async candidate => {
     const client = await GoogleMcp.connect(candidate.credentials, candidate.spreadsheetId, candidate.delegateEmail);
     try {
@@ -98,15 +109,19 @@ const app = createApp(engine, token, true, adminOidc || adminToken || staff.data
       await client.close();
     }
   },
-  calendarAccess: id => google?.connection(id) ?? Promise.resolve({ readable: true, writable: true }),
+  get calendarAccess() {
+    const current = booking.currentBooking.google;
+    return (id: string) => current?.connection(id) ?? Promise.resolve({ readable: true, writable: true });
+  },
 } : undefined, invoiceIssuer, stripeEnabled ? { apiKey: stripeApiKey!, webhookSecret: stripeSecret!, appBase: appBase! } : undefined, {
   allowedOrigins: process.env.ALLOWED_EMBED_ORIGINS?.split(',').map(value => value.trim()).filter(Boolean),
   brand: process.env.AGENCY_BRAND_NAME ?? process.env.AGENCY_LEGAL_NAME,
   stripe: stripeEnabled,
   conciergeSettings: () => ({ enabled: integrations.conciergeEnabled(), connection: integrations.concierge() }),
-});
+}, mockInvoiceIssuer);
 let refresh: Promise<string | void> | undefined;
 function refreshCatalogue(): Promise<string | void> {
+  const { engine, sheets } = booking.currentBooking;
   refresh ??= engine.refresh(sheets).catch(() => {
     app.log.error('Catalogue refresh failed; keeping last validated snapshot');
   }).finally(() => { refresh = undefined; });
@@ -121,27 +136,30 @@ const refreshTimer = setInterval(() => { void refreshCatalogue(); }, 300_000);
 let currentWork: Promise<void> | undefined;
 const workTimer = setInterval(() => {
   if (!currentWork) {
-    currentWork = engine.runJobs().catch(error => app.log.error(error, 'Job loop failed'))
+    const fail = (error: unknown) => app.log.error(error, 'Job loop failed');
+    currentWork = Promise.all([
+      booking.active().runJobs().catch(fail), booking.previousMock()?.runJobs().catch(fail),
+    ]).then(() => {})
       .finally(() => { currentWork = undefined; });
   }
 }, 250);
-const smtpHost = process.env.SMTP_HOST;
-const sender = process.env.SMTP_FROM;
-const smtpPort = Number(process.env.SMTP_PORT ?? 587);
-const smtp = smtpHost && sender && appBase ? nodemailer.createTransport({
-  host: smtpHost, port: smtpPort, secure: smtpPort === 465, requireTLS: smtpPort !== 465,
-  connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 15_000,
-  auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD ?? '' } : undefined,
-}) : undefined;
 let mailWork: Promise<void> | undefined;
-const mailTimer = smtp && sender && appBase ? setInterval(() => {
-  mailWork ??= engine.deliverNotifications(async message => {
-    await smtp.sendMail(bookingEmail(message, sender, appBase));
-  }, appBase, invoiceIssuer, process.env.AGENCY_OPERATIONS_EMAIL).catch(() => app.log.error('Notification delivery failed'))
-    .finally(() => { mailWork = undefined; });
+const mailTimer = appBase ? setInterval(() => {
+  const smtp = integrations.smtp();
+  if (!smtp || mailWork) return;
+  let transport: Awaited<ReturnType<typeof smtpTransport>> | undefined;
+  mailWork = booking.active().deliverNotifications(async message => {
+    transport ??= await smtpTransport(smtp.connection, smtp.managed);
+    await transport.sendMail(bookingEmail(message, smtp.connection.from, appBase));
+  }, appBase, invoiceIssuer(), process.env.AGENCY_OPERATIONS_EMAIL).catch(() => app.log.error('Notification delivery failed'))
+    .finally(() => {
+      transport?.close();
+      mailWork = undefined;
+    });
 }, 5000) : undefined;
 let calendarWork: Promise<void> | undefined;
 const calendarTimer = setInterval(() => {
+  const engine = booking.active();
   try { engine.scanDepartures(); }
   catch { app.log.error('Departure readiness scan failed'); }
   calendarWork ??= engine.reconcileCalendars().catch(() => app.log.error('Calendar reconciliation failed'))
@@ -158,9 +176,7 @@ async function shutdown(): Promise<void> {
   await calendarWork;
   await mailWork;
   await refresh;
-  engine.close();
-  mockCalendar?.close();
-  await google?.close();
+  await booking.close();
 }
 
 process.once('SIGINT', () => { void shutdown(); });

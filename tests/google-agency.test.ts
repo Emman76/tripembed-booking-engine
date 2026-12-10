@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { sampleSheetRanges } from '../scripts/sample-sheets.ts';
 import { BookingEngine } from '../src/engine.ts';
+import { BookingRuntime } from '../src/booking-runtime.ts';
 import { AgencyBookingCalendar, GoogleAccountOAuth } from '../src/google-agency.ts';
 import { GoogleCalendar } from '../src/google-calendar.ts';
 import { decodeSheets, type GoogleRequest } from '../src/google-sheets.ts';
 import { createApp } from '../src/http.ts';
 import { IntegrationSettings } from '../src/integration-settings.ts';
-import { MockCalendar, MockSheets } from '../src/mock.ts';
+import { MockCalendar, sampleCatalogue } from '../src/mock.ts';
 
 test('one agency calendar holds and confirms one private event and invites both staff together', async t => {
   type Event = {
@@ -117,16 +118,36 @@ test('one agency calendar holds and confirms one private event and invites both 
   assert.equal(cancellations.length, 2);
 });
 
-test('admin OAuth binds consent to the initiating browser and uses an encrypted per-agency connection', async t => {
+test('admin OAuth binds consent to the browser and activates Google without restarting', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'booking-google-oauth-test-'));
   const integrations = new IntegrationSettings(directory);
   const calendar = new MockCalendar();
-  const engine = new BookingEngine(calendar);
   const oauth = new GoogleAccountOAuth('http://127.0.0.1:3050', 'test-client', 'fixture-secret');
+  const catalogue = sampleCatalogue();
+  catalogue.tours[0].name = 'Google Rice Terrace Walk';
+  let invalidCatalogue = true;
+  const connect = () => ({
+    listEngagements: calendar.listEngagements.bind(calendar), createProvisional: calendar.createProvisional.bind(calendar),
+    confirm: calendar.confirm.bind(calendar), cancel: calendar.cancel.bind(calendar), close: async () => {},
+    identity: async () => 'agency@example.test', connection: async () => ({ writable: true, readable: true }),
+    loadCatalogue: async () => invalidCatalogue ? {} : catalogue,
+  });
+  const runtime = new BookingRuntime(directory, integrations, undefined, connect);
+  const mock = runtime.active();
+  await mock.refresh(runtime.currentBooking.sheets);
+  const selection = { tour_id: 'T001', departure: '2030-01-31T00:00:00Z', guest_count: 2, guide_language: 'English' };
+  const guest = { name: 'Guest', email: 'guest@example.test', mobile: '+12025550143' };
+  const oldQuote = await mock.createQuote(selection);
+  const unaccepted = await mock.createQuote(selection);
+  const oldBooking = await mock.accept(oldQuote.quote_token, guest);
   let exchanges = 0;
-  const app = createApp(engine, undefined, false, {
-    token: 'integration-admin', integrations, mode: 'mock', sheets: new MockSheets(),
-    identity: async () => 'mock', calendarAccess: async () => ({ writable: true, readable: true }),
+  const app = createApp(runtime, undefined, false, {
+    token: 'integration-admin', integrations,
+    get mode() { return runtime.currentBooking.google ? 'google' : 'mock'; },
+    get sheets() { return runtime.currentBooking.sheets; },
+    identity: async () => runtime.currentBooking.google?.identity() ?? 'mock',
+    calendarAccess: async () => ({ writable: true, readable: true }),
+    activateGoogleAccount: connection => runtime.activateGoogleAccount(connection),
     googleAccountOAuth: { callback: oauth.callback, begin: () => oauth.begin(),
       async finish(code, _attempt, draft) {
         assert.equal(code, 'code');
@@ -137,9 +158,12 @@ test('admin OAuth binds consent to the initiating browser and uses an encrypted 
   });
   t.after(async () => {
     await app.close();
-    engine.close();
+    await runtime.close();
     calendar.close();
-    for (const name of ['integration-settings.enc', 'integration-settings.key']) rmSync(join(directory, name), { force: true });
+    for (const name of ['integration-settings.enc', 'integration-settings.key', 'booking.db', 'mock-calendar.db', 'google/booking.db']) {
+      rmSync(join(directory, name), { force: true });
+    }
+    rmdirSync(join(directory, 'google'));
     rmdirSync(directory);
   });
   const api = '/api/v1/admin/integration-settings';
@@ -158,12 +182,47 @@ test('admin OAuth binds consent to the initiating browser and uses an encrypted 
   const cookie = String(begun.headers['set-cookie']).split(';')[0];
   assert.equal((await app.inject(callback)).headers.location, '/admin?google=failed');
   assert.equal((await app.inject({ url: callback + 'wrong', headers: { cookie } })).headers.location, '/admin?google=failed');
-  assert.equal((await app.inject({ url: callback, headers: { cookie } })).headers.location, '/admin?google=connected');
   assert.equal((await app.inject({ url: callback, headers: { cookie } })).headers.location, '/admin?google=failed');
-  assert.equal(exchanges, 1);
+  assert.equal(runtime.active(), mock);
+  assert.equal(new IntegrationSettings(directory).activeGoogleAccount, undefined);
+
+  async function reconnect() {
+    const start = await app.inject({ ...request, headers });
+    assert.equal(start.statusCode, 200, start.body);
+    const state = new URL(start.json().authorizationUrl).searchParams.get('state');
+    const url = oauth.callback.pathname + '?code=code&state=' + state;
+    const browser = { cookie: String(start.headers['set-cookie']).split(';')[0] };
+    const result = await app.inject({ url, headers: browser });
+    assert.equal((await app.inject({ url, headers: browser })).headers.location, '/admin?google=failed');
+    return result.headers.location;
+  }
+
+  invalidCatalogue = false;
+  assert.equal(await reconnect(), '/admin?google=connected');
+  assert.equal(exchanges, 2);
+  assert.notEqual(runtime.active(), mock);
+  assert.equal((await app.inject('/api/v1/tours')).json().tours[0].name, 'Google Rice Terrace Walk');
+  assert.equal((await app.inject({ url: '/api/v1/admin/integrations', headers })).json().mode, 'google');
+  const archived = (await app.inject({ url: '/api/v1/admin/bookings', headers })).json().bookings;
+  assert.equal(archived[0].id, oldBooking.id);
+  assert.equal(archived[0].archivedMock, true);
+  await mock.runJobs();
+  const oldStatus = await app.inject({ url: '/api/v1/bookings/' + oldBooking.id,
+    headers: { authorization: 'Bearer ' + oldBooking.booking_token } });
+  assert.equal(oldStatus.json().status, 'AWAITING_DEPOSIT');
+  const pay = (quoteToken: string) => app.inject({ method: 'POST', url: '/api/v1/bookings',
+    headers: { authorization: 'Bearer ' + quoteToken }, payload: { accepted: true, customer: guest } });
+  assert.equal((await pay(oldQuote.quote_token)).json().id, oldBooking.id);
+  assert.equal((await pay(unaccepted.quote_token)).statusCode, 409);
+
+  const liveEngine = runtime.active();
+  catalogue.tours[0].name = 'Reconnected Rice Terrace Walk';
+  assert.equal(await reconnect(), '/admin?google=connected');
+  assert.equal(runtime.active(), liveEngine);
+  assert.equal((await app.inject('/api/v1/tours')).json().tours[0].name, 'Reconnected Rice Terrace Walk');
   const status = await app.inject({ url: api, headers });
   assert.equal(status.json().googleAccount.email, 'agency@example.test');
-  assert.equal(status.json().googleAccount.pendingRestart, true);
+  assert.equal(status.json().googleAccount.pendingRestart, false);
   assert.doesNotMatch(status.body, /fixture-refresh-value/);
   assert.equal(new IntegrationSettings(directory).activeGoogleAccount?.calendarId, 'primary');
 });

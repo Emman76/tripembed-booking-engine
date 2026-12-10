@@ -8,6 +8,7 @@ import { invoiceNumber, renderInvoice, type InvoiceIssuer } from './invoice.ts';
 import { stripeCheckout, stripeReceipt, type StripeConfig } from './stripe.ts';
 import { registerWidgets, type WidgetConfig } from './widget-routes.ts';
 import { minuteLimiter } from './rate-limit.ts';
+import type { BookingEngines } from './booking-runtime.ts';
 
 const fields = {
   tour_id: { type: 'string', minLength: 1, maxLength: 80 },
@@ -30,8 +31,16 @@ function bearer(header?: string): string {
   return token;
 }
 
-export function createApp(engine: BookingEngine, mockOperatorToken?: string, logger = false,
-  admin?: AdminConfig, invoiceIssuer?: InvoiceIssuer, stripe?: StripeConfig, widgets?: WidgetConfig) {
+export function createApp(source: BookingEngine | BookingEngines, mockOperatorToken?: string, logger = false,
+  admin?: AdminConfig, invoiceIssuer?: InvoiceIssuer | (() => InvoiceIssuer), stripe?: StripeConfig, widgets?: WidgetConfig,
+  mockInvoiceIssuer?: InvoiceIssuer) {
+  const engine = () => source instanceof BookingEngine ? source : source.active();
+  const previousMock = () => source instanceof BookingEngine ? undefined : source.previousMock();
+  const issuer = () => typeof invoiceIssuer === 'function' ? invoiceIssuer() : invoiceIssuer;
+  const bookingEngine = (id: string) => {
+    const mock = previousMock();
+    return mock?.hasBooking(id) ? mock : engine();
+  };
   const rate = minuteLimiter();
   const app = Fastify({
     logger: logger && {
@@ -55,10 +64,10 @@ export function createApp(engine: BookingEngine, mockOperatorToken?: string, log
 
   app.get('/health', async () => ({ status: 'ok' }));
   app.get('/ready', async (_request, reply) => {
-    const ready = !engine.integrationSnapshot().stale;
+    const ready = !engine().integrationSnapshot().stale;
     return reply.code(ready ? 200 : 503).send({ status: ready ? 'ready' : 'waiting for catalogue' });
   });
-  if (admin) registerAdmin(app, engine, admin, invoiceIssuer);
+  if (admin) registerAdmin(app, engine, admin, issuer, previousMock);
   if (widgets) registerWidgets(app, engine, widgets);
   if (admin || widgets) {
     for (const [file, type] of [
@@ -70,17 +79,17 @@ export function createApp(engine: BookingEngine, mockOperatorToken?: string, log
         reply.type(type).send(createReadStream(new URL('../public/' + file, import.meta.url))));
     }
   }
-  app.get('/api/v1/tours', async () => engine.listTours());
+  app.get('/api/v1/tours', async () => engine().listTours());
   type Search = Omit<Selection, 'departure'> & { date_from: string; date_to: string };
   const localDate = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
   app.post<{ Body: Search }>('/api/v1/availability/search', {
     schema: { body: body({ ...fields, date_from: localDate, date_to: localDate }) },
-  }, async request => engine.search(request.body));
+  }, async request => engine().search(request.body));
 
   const timestamp = { type: 'string', minLength: 20, maxLength: 24 };
   app.post<{ Body: Selection }>('/api/v1/quotes', {
     schema: { body: body({ ...fields, departure: timestamp }) },
-  }, async (request, reply) => reply.code(201).send(await engine.createQuote(request.body)));
+  }, async (request, reply) => reply.code(201).send(await engine().createQuote(request.body)));
 
   app.post<{ Body: { accepted: true; customer: Customer } }>('/api/v1/bookings', {
     schema: { body: {
@@ -98,23 +107,32 @@ export function createApp(engine: BookingEngine, mockOperatorToken?: string, log
         },
       },
     } },
-  }, async (request, reply) => reply.code(202)
-    .send(await engine.accept(bearer(request.headers.authorization), request.body.customer)));
+  }, async (request, reply) => {
+    const token = bearer(request.headers.authorization);
+    const mock = previousMock();
+    const booking = mock?.hasQuote(token.split('.', 1)[0])
+      ? mock.replayMockQuote(token, request.body.customer)
+      : await engine().accept(token, request.body.customer);
+    return reply.code(202).send(booking);
+  });
 
   app.get<{ Params: { id: string } }>('/api/v1/bookings/:id', async request =>
-    engine.status(request.params.id, bearer(request.headers.authorization)));
+    bookingEngine(request.params.id).status(request.params.id, bearer(request.headers.authorization)));
 
   if (invoiceIssuer) {
     app.get<{ Params: { id: string } }>('/api/v1/bookings/:id/invoice', async (request, reply) => {
-      const invoice = engine.invoiceDetails(request.params.id, bearer(request.headers.authorization));
-      const pdf = await renderInvoice(invoice, invoiceIssuer);
+      const current = bookingEngine(request.params.id);
+      const invoice = current.invoiceDetails(request.params.id, bearer(request.headers.authorization));
+      const pdf = await renderInvoice(invoice, (current === previousMock() ? mockInvoiceIssuer : undefined) ?? issuer()!);
       return reply.type('application/pdf').header('Content-Disposition', 'attachment; filename="' + invoiceNumber(invoice.id) + '.pdf"')
         .send(Buffer.from(pdf));
     });
   }
   if (stripe) {
     app.post<{ Params: { id: string } }>('/api/v1/bookings/:id/checkout', async request => {
-      const invoice = engine.invoiceDetails(request.params.id, bearer(request.headers.authorization));
+      const current = bookingEngine(request.params.id);
+      const invoice = current.invoiceDetails(request.params.id, bearer(request.headers.authorization));
+      if (current === previousMock()) throw new BookingError(409, 'This test booking cannot be paid');
       return { url: await stripeCheckout(stripe, invoice) };
     });
     app.register(async routes => {
@@ -123,7 +141,7 @@ export function createApp(engine: BookingEngine, mockOperatorToken?: string, log
       routes.post<{ Body: Buffer }>('/api/v1/webhooks/stripe', { bodyLimit: 256 * 1024 }, async request => {
         const header = request.headers['stripe-signature'];
         const receipt = stripeReceipt(request.body, typeof header === 'string' ? header : undefined, stripe.webhookSecret);
-        if (receipt) engine.recordPayment(receipt, receipt.booking_id);
+        if (receipt) bookingEngine(receipt.booking_id).recordPayment(receipt, receipt.booking_id);
         return { received: true };
       });
     });
@@ -144,7 +162,8 @@ export function createApp(engine: BookingEngine, mockOperatorToken?: string, log
       if (token.length !== expected.length || !timingSafeEqual(token, expected)) {
         throw new BookingError(401, 'Invalid access token');
       }
-      return engine.recordPayment(request.body);
+      if (previousMock()) throw new BookingError(404, 'Mock payments are unavailable');
+      return engine().recordPayment(request.body);
     });
   }
   return app;

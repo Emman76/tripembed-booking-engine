@@ -11,8 +11,18 @@ export type InvoiceDetails = {
 };
 export type InvoiceIssuer = { name: string; billing: string; instructions: string };
 
+const depositPrefix = 'DEP-';
+
 export function invoiceNumber(id: number): string {
-  return 'DEP-' + String(id).padStart(6, '0');
+  return depositPrefix + String(id).padStart(6, '0');
+}
+
+export function parseInvoiceNumber(value: string): number | undefined {
+  const normalized = value.trim().toUpperCase();
+  const digits = normalized.startsWith(depositPrefix) ? normalized.slice(depositPrefix.length) : normalized;
+  if (!/^\d{1,16}$/.test(digits)) return undefined;
+  const id = Number(digits);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
 }
 
 async function embedLogo(document: PDFDocument, logo: string): Promise<PDFImage> {

@@ -29,7 +29,7 @@ function sessionId(request: FastifyRequest): string {
   return id;
 }
 
-export function registerWidgets(app: FastifyInstance, engine: BookingEngine, config: WidgetConfig) {
+export function registerWidgets(app: FastifyInstance, engine: () => BookingEngine, config: WidgetConfig) {
   const rate = minuteLimiter();
   const output = new URL('../dist/', import.meta.url);
   const origins = (config.allowedOrigins ?? []).map(value => {
@@ -41,7 +41,7 @@ export function registerWidgets(app: FastifyInstance, engine: BookingEngine, con
   const assets = new Map([['.js', 'application/javascript'], ['.css', 'text/css'], ['.webp', 'image/webp']]);
   app.get('/', async (_request, reply) => reply.redirect('/book'));
   app.get('/api/v1/widget-config', async () => ({
-    allowedOrigins: origins, brand: config.brand, stripe: Boolean(config.stripe), appearance: engine.siteAppearance(),
+    allowedOrigins: origins, brand: config.brand, stripe: Boolean(config.stripe), appearance: engine().siteAppearance(),
     conciergeEnabled: conciergeSettings().enabled,
   }));
   for (const route of ['/book', '/embed/booking', '/embed/concierge', '/concierge']) {
@@ -72,13 +72,13 @@ export function registerWidgets(app: FastifyInstance, engine: BookingEngine, con
   }
   app.post('/api/v1/sessions', async request => {
     rate('session:' + request.ip, 40);
-    return engine.session();
+    return engine().session();
   });
-  app.get('/api/v1/session', async request => engine.session(sessionId(request)));
+  app.get('/api/v1/session', async request => engine().session(sessionId(request)));
   app.patch('/api/v1/session', async request => {
     const parsed = sessionInput.safeParse(request.body);
     if (!parsed.success) throw new BookingError(400, 'Invalid preferences');
-    return engine.updateSession(sessionId(request), parsed.data);
+    return engine().updateSession(sessionId(request), parsed.data);
   });
   app.post('/api/v1/session/chat', async request => {
     const settings = conciergeSettings();
@@ -86,6 +86,6 @@ export function registerWidgets(app: FastifyInstance, engine: BookingEngine, con
     rate('chat:' + request.ip, 12);
     const parsed = chat.safeParse(request.body);
     if (!parsed.success) throw new BookingError(400, 'Send a message of up to 600 characters');
-    return concierge(engine, sessionId(request), parsed.data.message, settings.connection, undefined, parsed.data.display_language);
+    return concierge(engine(), sessionId(request), parsed.data.message, settings.connection, undefined, parsed.data.display_language);
   });
 }

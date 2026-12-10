@@ -8,7 +8,7 @@ import './style.css';
 
 type Tour = { tour_id: string; name: string; description?: string; name_id?: string; description_id?: string;
   nameTranslations?: LocalizedText; descriptionTranslations?: LocalizedText;
-  duration_minutes: number; min_guests: number; max_guests: number;
+  duration_minutes: number; min_guests: number; max_guests: number; region?: string;
   guide_languages: string[]; itinerary?: Pick<ItineraryItem, 'day' | 'activity' | 'location'>[] };
 type DateOption = { date: string; departures: string[] };
 type Quote = { quote_token: string; expires_at: string; return_at: string; currency: string; amount: number; deposit: number;
@@ -101,6 +101,7 @@ function App() {
   const sessionState = useRef<{ id: string; renewal?: Promise<string> }>({ id: session });
   const [prefs, setPrefs] = useState<Preferences>({ guest_count: 2 });
   const [tours, setTours] = useState<Tour[]>([]);
+  const [region, setRegion] = useState('');
   const [zone, setZone] = useState('UTC');
   const [error, setError] = useState('');
   const [ready, setReady] = useState(false);
@@ -192,8 +193,10 @@ function App() {
     return action(state.id);
   }
 
-  async function reload(id: string) {
+  async function reload(id: string, catalogue = tours) {
     const saved = await request<{ preferences: Preferences }>('session', 'GET', undefined, id);
+    const restored = catalogue.find(tour => tour.tour_id === (params.get('tour_id') || saved.preferences.tour_id));
+    if (restored) setRegion(current => current ? restored.region ?? '' : current);
     setPrefs(current => ({ ...current, ...saved.preferences, ...(params.get('tour_id') && { tour_id: params.get('tour_id')! }) }));
     if (saved.preferences.date_requested) setMonth(saved.preferences.date_requested.slice(0, 7));
     setDays(null);
@@ -210,6 +213,7 @@ function App() {
         setTours(catalogue.tours);
         setZone(catalogue.timezone);
         const preselected = catalogue.tours.find(tour => tour.tour_id === params.get('tour_id'));
+        if (preselected?.region) setRegion(preselected.region);
         setPrefs(current => ({ ...current, tour_id: preselected?.tour_id ?? catalogue.tours[0]?.tour_id }));
         if (embedded && parent !== window && document.referrer) {
           const origin = new URL(document.referrer).origin;
@@ -217,7 +221,7 @@ function App() {
         }
         let id = session;
         if (id) {
-          try { await reload(id); } catch { id = ''; }
+          try { await reload(id, catalogue.tours); } catch { id = ''; }
         }
         if (!id) {
           id = (await request<{ id: string }>('sessions', 'POST')).id;
@@ -263,7 +267,10 @@ function App() {
     return () => window.clearInterval(timer);
   }, [booking?.id, booking?.status, token]);
 
-  const selected = tours.find(tour => tour.tour_id === prefs.tour_id) ?? tours[0];
+  const regions = [...new Set(tours.flatMap(tour => tour.region ? [tour.region] : []))]
+    .sort((left, right) => left.localeCompare(right, locale));
+  const visibleTours = region ? tours.filter(tour => tour.region === region) : tours;
+  const selected = visibleTours.find(tour => tour.tour_id === prefs.tour_id) ?? visibleTours[0];
   const guideLanguage = guideLanguageFor(selected, prefs.guide_language);
   const durationMinutes = selected?.duration_minutes ?? 0;
   const duration = durationMinutes > 0
@@ -275,6 +282,10 @@ function App() {
     setPrefs(current => ({ ...current, ...change, departure: undefined }));
     setDays(null);
     setQuote(undefined);
+  }
+  function changeRegion(next: string) {
+    setRegion(next);
+    if (next && selected?.region !== next) change({ tour_id: tours.find(tour => tour.region === next)?.tour_id });
   }
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -444,13 +455,23 @@ function App() {
     </>}
     {ready && !chatMode && !booking && <>
       <form className="card stack booking-search" onSubmit={search} aria-busy={searching}>
-        <div className="field">
-        <div className="tour-field-heading"><label htmlFor="booking-tour">{t.tour}</label>
-          {hostedBooking && duration && <span dir="auto">{duration}</span>}
+        <div className={regions.length ? 'booking-location' : undefined}>
+          {regions.length > 0 && <div className="field">
+            <label htmlFor="booking-region">{t.region}</label>
+            <select id="booking-region" value={region} disabled={busy} onChange={event => changeRegion(event.target.value)}>
+              <option value="">{t.allRegions}</option>
+              {regions.map(area => <option key={area} value={area}>{area}</option>)}
+            </select>
+          </div>}
+          <div className="field">
+            <div className="tour-field-heading"><label htmlFor="booking-tour">{t.tour}</label>
+              {hostedBooking && duration && <span dir="auto">{duration}</span>}
+            </div>
+            <select id="booking-tour" value={selected?.tour_id ?? ''} disabled={busy} onChange={event => change({ tour_id: event.target.value })}>
+              {visibleTours.map(tour => <option key={tour.tour_id} value={tour.tour_id}>{tourName(tour)}</option>)}
+            </select>
+          </div>
         </div>
-        <select id="booking-tour" value={selected?.tour_id ?? ''} disabled={busy} onChange={event => change({ tour_id: event.target.value })}>
-          {tours.map(tour => <option key={tour.tour_id} value={tour.tour_id}>{tourName(tour)}</option>)}
-        </select></div>
         {selected && tourDescription(selected) && <p className="tour-description">{tourDescription(selected)}</p>}
         <div className="columns booking-preferences">
           <label>{t.travellers}<input type="number" required disabled={busy} min={selected?.min_guests ?? 1} max={selected?.max_guests ?? 1000}

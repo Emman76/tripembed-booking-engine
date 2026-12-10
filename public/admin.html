@@ -72,7 +72,7 @@
       </section>
       <section id="deposit-panel" aria-labelledby="deposit-title" tabindex="-1"><h2 id="deposit-title">Record a verified bank deposit</h2>
         <form id="deposit">
-          <label>Invoice number <input id="invoice-id" type="number" min="1" required></label>
+          <label>Invoice number <input id="invoice-id" placeholder="DEP-000001" maxlength="24" autocapitalize="characters" spellcheck="false" required></label>
           <label>Payment reference <input id="payment-id" required maxlength="128"></label>
           <label>Amount in minor units <input id="amount" type="number" min="1" required></label>
           <label>Currency <input id="currency" minlength="3" maxlength="3" required></label>
@@ -198,6 +198,35 @@
             <p id="google-key-state"></p>
             <div><button>Check and save Google connection</button></div>
             <p id="google-settings-status" role="status"></p>
+          </form>
+          <form id="smtp-settings" hidden>
+            <h3>Outgoing mail (SMTP)</h3>
+            <label><input type="checkbox" id="smtp-enabled"> Send booking emails and deposit invoices</label>
+            <label>Server hostname <input id="smtp-host" maxlength="253" placeholder="smtp.example.com"></label>
+            <label>Port <input id="smtp-port" type="number" min="1" max="65535" step="1"></label>
+            <label>Encryption <select id="smtp-security">
+              <option value="tls">TLS</option>
+              <option value="starttls">STARTTLS</option>
+            </select></label>
+            <label>Username (optional) <input id="smtp-username" maxlength="254" autocomplete="off"></label>
+            <label>Password or app password <input type="password" id="smtp-password" maxlength="512" autocomplete="new-password"></label>
+            <label>From email address <input id="smtp-from" type="email" maxlength="254"></label>
+            <div><button>Check and save SMTP</button></div>
+            <p id="smtp-settings-status" role="status"></p>
+          </form>
+          <form id="imap-settings" hidden>
+            <h3>Incoming mail (IMAP)</h3>
+            <label><input type="checkbox" id="imap-enabled"> Enable IMAP connection</label>
+            <label>Server hostname <input id="imap-host" maxlength="253" placeholder="imap.example.com"></label>
+            <label>Port <input id="imap-port" type="number" min="1" max="65535" step="1"></label>
+            <label>Encryption <select id="imap-security">
+              <option value="tls">TLS</option>
+              <option value="starttls">STARTTLS</option>
+            </select></label>
+            <label>Username <input id="imap-username" maxlength="254" autocomplete="off"></label>
+            <label>Password or app password <input type="password" id="imap-password" maxlength="512" autocomplete="new-password"></label>
+            <div><button>Check and save IMAP</button></div>
+            <p id="imap-settings-status" role="status"></p>
           </form>
           </div>
         </details>

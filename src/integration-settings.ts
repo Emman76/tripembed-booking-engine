@@ -1,10 +1,11 @@
-﻿import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { ConciergeConfig } from './concierge.ts';
 import { BookingError } from './contracts.ts';
 import type { GoogleAccountConnection, GoogleAccountDraft } from './google-agency.ts';
+import type { MailConnection, MailProtocol, SmtpConnection, mailInput } from './mail-connection.ts';
 
 export const googleCredentialInput = z.object({
   type: z.literal('service_account'),
@@ -29,10 +30,12 @@ export const googleInput = z.object({
   credentials: googleCredentialInput.optional(),
 }).strict();
 
+type MailSetting = { enabled: boolean; connection?: MailConnection };
 type State = {
   concierge?: { enabled: boolean; connection: ConciergeConfig };
   google?: GoogleConnection;
   googleAccount?: GoogleAccountConnection;
+  mail?: Partial<Record<MailProtocol, MailSetting>>;
 };
 type LegacyGoogle = { spreadsheetId: string; credentialPath: string; delegateEmail?: string };
 
@@ -41,18 +44,20 @@ export class IntegrationSettings {
   private readonly keyFile: string;
   private state: State;
   readonly activeGoogle?: GoogleConnection | LegacyGoogle;
-  readonly activeGoogleAccount?: GoogleAccountConnection | undefined;
+
+  get activeGoogleAccount() { return this.state.googleAccount; }
 
   private readonly legacyConcierge?: ConciergeConfig;
+  private readonly legacySmtp?: SmtpConnection;
 
-  constructor(directory: string, legacyConcierge?: ConciergeConfig, legacyGoogle?: LegacyGoogle) {
+  constructor(directory: string, legacyConcierge?: ConciergeConfig, legacyGoogle?: LegacyGoogle, legacySmtp?: SmtpConnection) {
     this.legacyConcierge = legacyConcierge;
+    this.legacySmtp = legacySmtp;
     mkdirSync(directory, { recursive: true });
     this.file = join(directory, 'integration-settings.enc');
     this.keyFile = join(directory, 'integration-settings.key');
     this.state = existsSync(this.file) ? this.read() : {};
     this.activeGoogle = this.state.google ?? legacyGoogle;
-    this.activeGoogleAccount = this.state.googleAccount;
   }
 
   private read(): State {
@@ -81,6 +86,23 @@ export class IntegrationSettings {
     return this.state.concierge?.enabled ?? Boolean(this.legacyConcierge);
   }
 
+  private mailSetting(protocol: MailProtocol): MailSetting {
+    return this.state.mail?.[protocol] ?? { enabled: protocol === 'smtp' && Boolean(this.legacySmtp),
+      connection: protocol === 'smtp' ? this.legacySmtp : undefined };
+  }
+
+  smtp() {
+    const { enabled, connection } = this.mailSetting('smtp');
+    if (enabled && connection?.protocol === 'smtp') return { connection, managed: Boolean(this.state.mail?.smtp) };
+  }
+
+  private mailSummary(protocol: MailProtocol) {
+    const { enabled, connection } = this.mailSetting(protocol);
+    return { enabled, host: connection?.host ?? '', port: connection?.port ?? (protocol === 'smtp' ? 587 : 993),
+      security: connection?.security ?? (protocol === 'smtp' ? 'starttls' : 'tls'), username: connection?.username ?? '',
+      from: connection?.protocol === 'smtp' ? connection.from : '', hasPassword: Boolean(connection?.password) };
+  }
+
   summary() {
     const concierge = this.concierge();
     const google = this.state.google ?? this.activeGoogle;
@@ -90,10 +112,29 @@ export class IntegrationSettings {
         monthlyBudget: concierge?.monthlyBudget ?? 10, maxRequestCost: concierge?.maxRequestCost ?? 0.05 },
       googleAccount: this.state.googleAccount && { email: this.state.googleAccount.email,
         spreadsheetId: this.state.googleAccount.spreadsheetId, calendarId: this.state.googleAccount.calendarId,
-        pendingRestart: this.activeGoogleAccount !== this.state.googleAccount },
+        pendingRestart: false },
       google: { spreadsheetId: google?.spreadsheetId ?? '', delegateEmail: google?.delegateEmail ?? '',
         hasCredentials: Boolean(google), pendingRestart: Boolean(this.state.google && this.activeGoogle !== this.state.google) },
+      mail: { smtp: this.mailSummary('smtp'), imap: this.mailSummary('imap') },
     };
+  }
+
+  async saveMail(input: z.infer<typeof mailInput>, verify: (connection: MailConnection) => Promise<void>) {
+    const protocol = input.enabled ? input.connection.protocol : input.protocol;
+    const previous = this.state.mail?.[protocol];
+    const existing = this.mailSetting(protocol).connection;
+    let connection = existing;
+    if (input.enabled) {
+      const draft = input.connection;
+      const sameLogin = existing && (['host', 'port', 'security', 'username'] as const)
+        .every(field => existing[field] === draft[field]);
+      const password = draft.username ? draft.password || (sameLogin ? existing.password : undefined) : undefined;
+      if (draft.username && !password) throw new BookingError(400, 'Enter the mail account password for this connection');
+      connection = { ...draft, password };
+      await verify(connection);
+    }
+    if (previous !== this.state.mail?.[protocol]) throw new BookingError(409, 'Mail settings changed. Reload and try again');
+    this.save({ ...this.state, mail: { ...this.state.mail, [protocol]: { enabled: input.enabled, connection } } });
   }
 
   saveConcierge(input: z.infer<typeof conciergeInput>) {
@@ -113,11 +154,15 @@ export class IntegrationSettings {
     }
   }
 
-  saveGoogleAccount(connection: GoogleAccountConnection): void {
+  checkGoogleAccount(connection: GoogleAccountConnection): void {
     this.checkAccountDraft(connection);
     if (this.state.googleAccount && this.state.googleAccount.email !== connection.email) {
       throw new BookingError(409, 'Reconnect with the original Google account');
     }
+  }
+
+  saveGoogleAccount(connection: GoogleAccountConnection): void {
+    this.checkGoogleAccount(connection);
     this.save({ ...this.state, googleAccount: connection });
   }
 

@@ -71,6 +71,27 @@ export class BookingEngine {
     this.db.close();
   }
 
+  replaceCalendar(calendar: CalendarAdapter): void {
+    this.calendar = calendar;
+  }
+
+  hasBooking(id: string): boolean {
+    return Boolean(this.get('SELECT 1 FROM bookings WHERE id = ?', id));
+  }
+
+  hasQuote(id: string): boolean {
+    return Boolean(this.get('SELECT 1 FROM quotes WHERE id = ?', id));
+  }
+
+  replayMockQuote(token: string, submitted: Customer) {
+    const quoteId = this.authorize('quote', token);
+    const quote = this.get<Pick<QuoteRow, 'expires_at'>>('SELECT expires_at FROM quotes WHERE id = ?', quoteId);
+    if (!quote || quote.expires_at <= this.clock()) throw new BookingError(409, 'Quote expired');
+    const booking = this.bookingForQuote(quoteId);
+    if (!booking) throw new BookingError(409, 'The catalogue connection changed. Request a fresh quote');
+    return this.replayAcceptance(booking, { ...submitted, mobile: normalizeMobile(submitted.mobile) });
+  }
+
   siteAppearance(): SiteAppearance | null {
     const saved = this.get<{ value: string }>('SELECT value FROM engine_settings WHERE name = ?', 'site_appearance');
     return saved ? JSON.parse(saved.value) as SiteAppearance : null;
@@ -131,6 +152,11 @@ export class BookingEngine {
       throw error;
     }).finally(() => { this.refreshing = undefined; });
     return this.refreshing;
+  }
+
+  async refreshConnection(adapter: SheetsAdapter): Promise<string> {
+    await this.refreshing?.catch(() => {});
+    return this.refresh(adapter);
   }
 
   private async publishSnapshot(adapter: SheetsAdapter): Promise<string> {
@@ -469,9 +495,9 @@ export class BookingEngine {
       today: Temporal.Instant.fromEpochMilliseconds(this.clock()).toZonedDateTimeISO(timezone).toPlainDate().toString(),
       tours: tours.filter(tour => tour.active).map(tour => {
         const { tour_id, name, description, name_id, description_id, nameTranslations, descriptionTranslations,
-          duration_minutes, min_guests, max_guests } = tour;
+          duration_minutes, min_guests, max_guests, region } = tour;
         return { tour_id, name, description, name_id, description_id, nameTranslations, descriptionTranslations,
-          duration_minutes, min_guests, max_guests,
+          duration_minutes, min_guests, max_guests, region,
           guide_languages: guideLanguages(catalogue, tour),
           itinerary: catalogue.itinerary.filter(item => item.itinerary_id === tour.itinerary_id)
             .sort((a, b) => a.day - b.day || a.sequence - b.sequence)
@@ -741,7 +767,8 @@ export class BookingEngine {
       id: booking.id, status, calendar_status: booking.sync_status,
       deposit_status: payment?.timing ?? 'UNPAID', reason: booking.reason,
       ...(cancellation && { refund_status: cancellation.refund_state === 'NOT_REQUIRED' && payment ? 'REVIEW' : cancellation.refund_state }),
-      ...(invoice && { invoice: { id: invoice.id, amount: invoice.amount, currency: invoice.currency, deadline: iso(booking.deadline) } }),
+      ...(invoice && { invoice: { id: invoice.id, number: invoiceNumber(invoice.id), amount: invoice.amount,
+        currency: invoice.currency, deadline: iso(booking.deadline) } }),
     };
   }
 
