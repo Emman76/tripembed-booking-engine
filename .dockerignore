@@ -5,3 +5,10 @@ data
 .env
 .test-data
 dist
+
+.env.*
+deer-flow
+.agents
+outputs
+brag-output
+travelagent.txt

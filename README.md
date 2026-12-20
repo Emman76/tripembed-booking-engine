@@ -67,3 +67,11 @@ Sign in as an administrator at `/admin` and open **Invoice settings**.
 - Use **Download preview** to check the layout with sample booking details, then **Save invoice settings**. New quotes use the saved currency, rate and tax percentage. The layout and logo are saved with each invoice when it is issued.
 
 See [embedding](docs/embedding.md) and [Linux deployment](docs/deployment.md). Browser checks can run with `npm run test:browser` after building. The test defaults to installed Chrome. Set `BOOKING_BROWSER_CHANNEL=chromium` if using Playwright's Chromium build.
+
+## Travel planner
+
+Deploy a private [DeerFlow 2.0 gateway](https://github.com/bytedance/deer-flow/tree/v2.0.0) with a model and the `web_search` and `web_fetch` tools from its [example configuration](https://github.com/bytedance/deer-flow/blob/v2.0.0/config.example.yaml). Use a dedicated planner deployment with only the web tools configured, memory disabled, and no access to TripEmbed credentials, volumes, or operational tools. Keep access to the gateway private to the TripEmbed backend.
+
+1. Set `DEERFLOW_BASE_URL` to the gateway root (for example, `http://127.0.0.1:2026` for two locally running processes). For containers, use a gateway hostname reachable from the app container. On DeerFlow 2.0.0, set `DEERFLOW_USERNAME` (email) and `DEERFLOW_PASSWORD` to a dedicated non-admin DeerFlow account. Use `DEERFLOW_API_TOKEN` instead for a gateway or private proxy that supports bearer authentication.
+2. Start TripEmbed with the connection variables. In **Admin → Connection settings → Travel planner**, enable the planner and save. The switch starts off per agency and changes take effect immediately.
+3. Open **Plan a trip** from `/book` or visit `/plan`. Enter an origin, up to five ordered destinations, dates, and party size. Recommendations link to their public sources. TripEmbed checks eligible catalogue tours and opens its usual booking flow with the itinerary date and party size. Check external availability and fares with the provider.

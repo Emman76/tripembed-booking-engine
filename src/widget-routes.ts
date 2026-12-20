@@ -6,10 +6,13 @@ import { concierge, type ConciergeConfig } from './concierge.ts';
 import type { BookingEngine } from './engine.ts';
 import { minuteLimiter } from './rate-limit.ts';
 import { isSiteLanguage, type SiteLanguage } from './appearance.ts';
+import { plannerInput, type PlannerResearch } from './travel-planner.ts';
 
 export type WidgetConfig = {
   allowedOrigins?: string[]; concierge?: ConciergeConfig; brand?: string; stripe?: boolean;
   conciergeSettings?: () => { enabled: boolean; connection?: ConciergeConfig };
+  planner?: PlannerResearch;
+  plannerEnabled?: () => boolean;
 };
 const sessionInput = z.object({
   tour_id: z.string().min(1).max(80).optional(),
@@ -38,14 +41,18 @@ export function registerWidgets(app: FastifyInstance, engine: () => BookingEngin
     return url.origin;
   });
   const conciergeSettings = config.conciergeSettings ?? (() => ({ enabled: true, connection: config.concierge }));
+  const plannerEnabled = () => Boolean(config.planner && config.plannerEnabled?.());
+  let activePlans = 0;
   const assets = new Map([['.js', 'application/javascript'], ['.css', 'text/css'], ['.webp', 'image/webp']]);
   app.get('/', async (_request, reply) => reply.redirect('/book'));
   app.get('/api/v1/widget-config', async () => ({
     allowedOrigins: origins, brand: config.brand, stripe: Boolean(config.stripe), appearance: engine().siteAppearance(),
     conciergeEnabled: conciergeSettings().enabled,
+    plannerEnabled: plannerEnabled(),
   }));
-  for (const route of ['/book', '/embed/booking', '/embed/concierge', '/concierge']) {
+  for (const route of ['/book', '/embed/booking', '/embed/concierge', '/concierge', '/plan']) {
     app.get(route, async (_request, reply) => {
+      if (route === '/plan' && !plannerEnabled()) return reply.redirect('/book');
       if (route.endsWith('/concierge') && !conciergeSettings().enabled) {
         return reply.redirect(route.startsWith('/embed/') ? '/embed/booking' : '/book');
       }
@@ -87,5 +94,23 @@ export function registerWidgets(app: FastifyInstance, engine: () => BookingEngin
     const parsed = chat.safeParse(request.body);
     if (!parsed.success) throw new BookingError(400, 'Send a message of up to 600 characters');
     return concierge(engine(), sessionId(request), parsed.data.message, settings.connection, undefined, parsed.data.display_language);
+  });
+  app.post('/api/v1/travel-plan', async (request, reply) => {
+    if (!plannerEnabled() || !config.planner) throw new BookingError(404, 'Travel planner is disabled');
+    const parsed = plannerInput.safeParse(request.body);
+    if (!parsed.success) throw new BookingError(400, 'Enter valid trip dates, places and traveler count');
+    engine().session(sessionId(request));
+    rate('planner:' + request.ip, 3);
+    if (activePlans >= 3) throw new BookingError(429, 'The travel planner is busy. Please try again shortly.');
+    const controller = new AbortController();
+    const disconnect = () => controller.abort();
+    reply.raw.once('close', disconnect);
+    activePlans++;
+    try {
+      return await config.planner(engine(), parsed.data, controller.signal);
+    } finally {
+      activePlans--;
+      reply.raw.off('close', disconnect);
+    }
   });
 }

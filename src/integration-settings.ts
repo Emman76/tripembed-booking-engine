@@ -33,6 +33,7 @@ export const googleInput = z.object({
 type MailSetting = { enabled: boolean; connection?: MailConnection };
 type State = {
   concierge?: { enabled: boolean; connection: ConciergeConfig };
+  plannerEnabled?: boolean;
   google?: GoogleConnection;
   googleAccount?: GoogleAccountConnection;
   mail?: Partial<Record<MailProtocol, MailSetting>>;
@@ -86,6 +87,14 @@ export class IntegrationSettings {
     return this.state.concierge?.enabled ?? Boolean(this.legacyConcierge);
   }
 
+  plannerEnabled() {
+    return this.state.plannerEnabled === true;
+  }
+
+  setPlannerEnabled(enabled: boolean) {
+    this.save({ ...this.state, plannerEnabled: enabled });
+  }
+
   private mailSetting(protocol: MailProtocol): MailSetting {
     return this.state.mail?.[protocol] ?? { enabled: protocol === 'smtp' && Boolean(this.legacySmtp),
       connection: protocol === 'smtp' ? this.legacySmtp : undefined };
@@ -107,6 +116,7 @@ export class IntegrationSettings {
     const concierge = this.concierge();
     const google = this.state.google ?? this.activeGoogle;
     return {
+      planner: { enabled: this.plannerEnabled() },
       concierge: { enabled: this.conciergeEnabled(), hasKey: Boolean(concierge?.apiKey),
         model: concierge?.models[0] ?? '', fallbackModel: concierge?.models[1] ?? '',
         monthlyBudget: concierge?.monthlyBudget ?? 10, maxRequestCost: concierge?.maxRequestCost ?? 0.05 },

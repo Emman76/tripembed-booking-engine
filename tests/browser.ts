@@ -10,6 +10,9 @@ import { MockCalendar, MockSheets, sampleCatalogue } from '../src/mock.ts';
 import { createApp } from '../src/http.ts';
 import { siteLanguages } from '../src/appearance.ts';
 import { IntegrationSettings } from '../src/integration-settings.ts';
+import { deerFlowPlanner } from '../src/travel-planner.ts';
+
+const liveGateway = process.env.TEST_LIVE_DEERFLOW_URL;
 
 const now = Date.parse('2030-01-30T00:00:00Z');
 let engineOrigin = '';
@@ -48,6 +51,7 @@ const integrations = new IntegrationSettings(settingsDirectory);
 let useManagedConcierge = false;
 const app = createApp(engine, undefined, false, {
   token: operator, actor: 'test', mode: 'mock', sheets, identity: async () => 'Test identity', integrations,
+  plannerConfigured: true,
   calendarAccess: async () => ({ readable: true, writable: true }),
   checkMail: async candidate => {
     assert.equal(candidate.host, candidate.protocol + '.example.test');
@@ -61,6 +65,20 @@ const app = createApp(engine, undefined, false, {
   allowedOrigins: [demo], brand: 'Sample Agency',
   conciergeSettings: () => ({ enabled: !useManagedConcierge || integrations.conciergeEnabled(),
     connection: integrations.concierge() }),
+  plannerEnabled: () => integrations.plannerEnabled(),
+  planner: liveGateway ? deerFlowPlanner(liveGateway, process.env.DEERFLOW_API_TOKEN) : async (_engine, trip) => ({
+    researchedAt: new Date(now).toISOString(),
+    stops: [
+      { place: trip.origin, date: trip.start, items: [
+        { kind: 'tour', name: 'Rice Terrace Walk', tour_id: 'T001', guide_language: 'English', availability: 'available' },
+      ] },
+      { place: trip.destinations[0], date: trip.end, items: [
+        { kind: 'transport', mode: 'ferry', name: 'Harbor ferry', details: 'Bali to Lombok', source: 'https://ferry.example.com/' },
+        { kind: 'hotel', name: 'Harbor hotel', details: 'Close to the ferry terminal', source: 'https://hotel.example.com/' },
+      ] },
+    ],
+    gaps: ['Check whether the hotel has rooms for your dates.'],
+  }),
 });
 engineOrigin = await app.listen({ host: '127.0.0.1', port: 0 });
 const browser = await chromium.launch({ channel: process.env.BOOKING_BROWSER_CHANNEL || 'chrome',
@@ -354,6 +372,54 @@ try {
   useManagedConcierge = true;
   const settings = connectionPanel;
   await settings.locator('summary').click();
+  const enablePlanner = settings.getByLabel('Enable the travel planner on the booking site');
+  assert.equal(await enablePlanner.isChecked(), false);
+  await enablePlanner.check();
+  await settings.getByRole('button', { name: 'Save travel planner settings' }).click();
+  await settings.getByText('Travel planner enabled.', { exact: true }).waitFor();
+  const plannerPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await plannerPage.goto(engineOrigin + '/book?lang=en');
+  await plannerPage.getByRole('link', { name: 'Plan a trip' }).click();
+  await plannerPage.getByLabel('Starting point').fill('Bali');
+  await plannerPage.getByLabel('Destinations').fill('Lombok');
+  await plannerPage.getByLabel('Start date').fill('2030-02-02');
+  await plannerPage.getByLabel('End date').fill('2030-02-04');
+  await plannerPage.getByLabel('Travelers').fill('3');
+  if (liveGateway) {
+    await plannerPage.getByLabel('Preferences').fill(
+      'Start with the Rice Terrace Walk in Bali, then take a ferry to Lombok. Include a sourced ferry and hotel.');
+  }
+  const responsePromise = plannerPage.waitForResponse(r => r.url().endsWith('/api/v1/travel-plan'), { timeout: 135000 });
+  await plannerPage.getByRole('button', { name: 'Build my itinerary' }).click();
+  const planResponse = await responsePromise;
+  assert.equal(planResponse.status(), 200, await planResponse.text());
+  await plannerPage.getByRole('heading', { name: 'Your itinerary' }).waitFor();
+  assert.ok(await plannerPage.locator('body').evaluate(body => body.scrollWidth <= innerWidth));
+  if (liveGateway) {
+    console.log(await planResponse.text());
+    assert.ok(await plannerPage.getByRole('link', { name: /Source ·/ }).count());
+  } else {
+    assert.equal(await plannerPage.getByRole('link', { name: /ferry.example.com/ }).getAttribute('href'), 'https://ferry.example.com/');
+    assert.equal(await plannerPage.getByRole('link', { name: /hotel.example.com/ }).getAttribute('href'), 'https://hotel.example.com/');
+  }
+  if (process.env.BOOKING_PLANNER_SCREENSHOTS) {
+    await plannerPage.screenshot({ path: join(process.env.BOOKING_PLANNER_SCREENSHOTS, 'planner-mobile.png'), fullPage: true });
+    await plannerPage.setViewportSize({ width: 1280, height: 900 });
+    await plannerPage.screenshot({ path: join(process.env.BOOKING_PLANNER_SCREENSHOTS, 'planner-desktop.png'), fullPage: true });
+  }
+  await plannerPage.getByRole('link', { name: 'View tour availability' }).click();
+  await plannerPage.waitForURL('**/book?*from=planner*');
+  await plannerPage.getByLabel('Departure month').waitFor();
+  assert.equal(await plannerPage.getByLabel('Departure month').inputValue(), '2030-02');
+  assert.equal(await plannerPage.getByRole('spinbutton').inputValue(), '3');
+  await enablePlanner.uncheck();
+  await settings.getByRole('button', { name: 'Save travel planner settings' }).click();
+  await settings.getByText('Travel planner disabled.', { exact: true }).waitFor();
+  await plannerPage.goto(engineOrigin + '/plan');
+  await plannerPage.waitForURL('**/book');
+  await plannerPage.getByRole('spinbutton').waitFor();
+  assert.equal(await plannerPage.getByRole('link', { name: 'Plan a trip' }).count(), 0);
+  await plannerPage.close();
   await settings.getByLabel('OpenRouter API key').fill('synthetic-openrouter-key');
   await settings.getByLabel('Model ID', { exact: true }).fill('test/model');
   const enableConcierge = settings.getByLabel('Enable the concierge on the booking site');

@@ -4,6 +4,8 @@ import { buttonText, isSiteLanguage, siteFonts, siteLanguages, type LocalizedTex
 import { errorMessage, localeTags, messages } from './messages.ts';
 import type { BookingPreferences as Preferences, ItineraryItem } from '../src/contracts.ts';
 import type { ConciergeAvailability } from '../src/concierge.ts';
+import type { TravelPlan } from '../src/travel-planner.ts';
+import { TravelPlanner, type TripRequest } from './travel-planner.tsx';
 import './style.css';
 
 type Tour = { tour_id: string; name: string; description?: string; name_id?: string; description_id?: string;
@@ -16,7 +18,8 @@ type Quote = { quote_token: string; expires_at: string; return_at: string; curre
   invoice_amounts?: { currency: string; total: number; deposit: number } };
 type BookingStatus = 'HOLD_PENDING_SYNC' | 'AWAITING_DEPOSIT' | 'CONFIRMED' | 'EXCEPTION' | 'EXPIRED' | 'CANCELLED' | 'IN_PROGRESS' | 'COMPLETED';
 type Booking = { id: string; booking_token?: string; status: BookingStatus; reason?: string; invoice?: { deadline: string } };
-type Config = { brand?: string; allowedOrigins: string[]; stripe: boolean; conciergeEnabled?: boolean; appearance?: SiteAppearance | null };
+type Config = { brand?: string; allowedOrigins: string[]; stripe: boolean; conciergeEnabled?: boolean;
+  plannerEnabled?: boolean; appearance?: SiteAppearance | null };
 const chatMode = location.pathname.endsWith('/concierge');
 const embedded = location.pathname.startsWith('/embed/');
 const params = new URLSearchParams(location.search);
@@ -55,6 +58,20 @@ async function request<T>(path: string, method = 'GET', data?: unknown, token?: 
   });
   if (!response.ok) throw new RequestError(response.status, (await response.json()).error ?? 'Request failed');
   return response.json();
+}
+
+async function researchTrip(trip: TripRequest) {
+  let id = cached('travel-session');
+  if (id) {
+    try {
+      return await request<TravelPlan>('travel-plan', 'POST', trip, id);
+    } catch (error) {
+      if (!(error instanceof RequestError) || error.status !== 404 || error.message !== 'Session expired') throw error;
+    }
+  }
+  id = (await request<{ id: string }>('sessions', 'POST')).id;
+  cached('travel-session', id);
+  return request<TravelPlan>('travel-plan', 'POST', trip, id);
 }
 
 function money(amount: number, currency: string, locale: string) {
@@ -227,7 +244,18 @@ function App() {
           id = (await request<{ id: string }>('sessions', 'POST')).id;
           rememberSession(id);
         }
-        const existing = emailedId ?? cached('travel-booking-id');
+        const date = params.get('date') ?? '';
+        const plannerDate = Date.parse(date);
+        const guests = Number(params.get('guests'));
+        const fromPlanner = params.get('from') === 'planner' && preselected &&
+          Number.isFinite(plannerDate) && new Date(plannerDate).toISOString().slice(0, 10) === date && Number.isInteger(guests) &&
+          guests >= preselected.min_guests && guests <= preselected.max_guests;
+        if (fromPlanner && preselected) {
+          const guide_language = guideLanguageFor(preselected, params.get('guide_language') ?? undefined);
+          setPrefs({ tour_id: preselected.tour_id, date_requested: date, guest_count: guests, guide_language });
+          setMonth(date.slice(0, 7));
+        }
+        const existing = emailedId ?? (fromPlanner ? '' : cached('travel-booking-id'));
         if (!chatMode && existing && token) {
           try {
             setBooking(await request<Booking>('bookings/' + encodeURIComponent(existing), 'GET', undefined, token));
@@ -313,7 +341,9 @@ function App() {
       const result = await request<{ dates: DateOption[] }>('availability/search', 'POST', { ...selection, ...monthRange(month) });
       if (focusResults) resultToFocus.current = 'dates';
       setDays(result.dates);
-      setSelectedDay('');
+      const preferred = params.get('from') === 'planner'
+        ? result.dates.find(day => day.date === prefs.date_requested && day.departures.length) : undefined;
+      setSelectedDay(preferred?.date ?? '');
       setQuote(undefined);
     });
     setSearching(false);
@@ -388,6 +418,9 @@ function App() {
         tripembed.
       </p>}
       {config.brand && <p className="brand">{config.brand}</p>}
+      {hostedBooking && config.plannerEnabled && <a className="planner-entry"
+        href={'/plan?' + new URLSearchParams({ lang: displayLanguage,
+          ...(params.get('theme') === 'dark' && { theme: 'dark' }) })} lang="en">Plan a trip</a>}
       <div className="site-language">
         <label htmlFor="site-language">{t.language}</label>
         <select id="site-language" value={displayLanguage} onChange={event => {
@@ -561,4 +594,4 @@ function App() {
   </main>;
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(location.pathname === '/plan' ? <TravelPlanner research={researchTrip} /> : <App />);

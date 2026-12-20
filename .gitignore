@@ -9,3 +9,7 @@ dist/
 travelagent.txt
 outputs/
 brag-output/
+
+/.agents/
+/deer-flow/
+/.github/Tripembed Error.png

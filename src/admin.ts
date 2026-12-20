@@ -17,6 +17,7 @@ import type { GoogleAccountConnection, GoogleAccountDraft, GoogleAccountLogin, G
 
 export type AdminConfig = {
   integrations?: IntegrationSettings;
+  plannerConfigured?: boolean;
   googleAccountOAuth?: Pick<GoogleAccountOAuth, 'callback' | 'begin' | 'finish'>;
   activateGoogleAccount?: (connection: GoogleAccountConnection) => Promise<void>;
   checkGoogle?: Parameters<IntegrationSettings['saveGoogle']>[1];
@@ -199,6 +200,7 @@ export function registerAdmin(app: FastifyInstance, engine: () => BookingEngine,
     routes.get('/integration-settings', async request => {
       if (!config.integrations || identityFor(request).role !== 'admin') return { canEdit: false };
       return { canEdit: true, mailAvailable: Boolean(config.checkMail),
+        plannerConfigured: Boolean(config.plannerConfigured),
         googleAccountAvailable: Boolean(oauth && activateGoogleAccount) && !config.integrations.activeGoogle,
         ...config.integrations.summary() };
     });
@@ -223,6 +225,18 @@ export function registerAdmin(app: FastifyInstance, engine: () => BookingEngine,
       } finally {
         checkingMail.delete(protocol);
       }
+    });
+    routes.put('/integration-settings/planner', async request => {
+      const actor = principal(request, 'admin');
+      if (!config.integrations) throw new BookingError(404, 'Integration settings are unavailable');
+      const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(request.body);
+      if (!parsed.success) throw new BookingError(400, 'Choose whether to enable the travel planner');
+      if (parsed.data.enabled && !config.plannerConfigured) {
+        throw new BookingError(409, 'Configure the DeerFlow gateway before enabling the travel planner');
+      }
+      config.integrations.setPlannerEnabled(parsed.data.enabled);
+      engine().audit(actor, 'Travel planner settings saved', parsed.data.enabled ? 'enabled' : 'disabled');
+      return config.integrations.summary();
     });
     routes.put('/integration-settings/concierge', async request => {
       const actor = principal(request, 'admin');

@@ -24,6 +24,8 @@ compose=(docker compose -f docker-compose.yml -f compose.production.yml)
 if "${compose[@]}" config --environment | awk '/^(GOOGLE_CREDENTIALS_FILE|GOOGLE_MASTER_SPREADSHEET_ID)=.+/ { found = 1 } END { exit !found }'; then
   compose+=(-f docker-compose.google.yml)
 fi
+services=()
+if [[ "${DEPLOY_APP_ONLY:-0}" == 1 ]]; then services=(app); fi
 release_file="$common/travel-booking-release"
 if [[ "${1:-}" == --rollback ]]; then
   release="${2:-}"
@@ -36,7 +38,7 @@ if [[ "${1:-}" == --rollback ]]; then
   docker image inspect "$APP_IMAGE" >/dev/null
   "${compose[@]}" run --rm --no-deps -T app node -e 'const fs = require("node:fs"); const path = require("node:path"); if (fs.existsSync(path.join(process.env.BOOKING_DATA_DIR || "/app/data", "integration-settings.enc")) && !fs.existsSync("/app/src/integration-settings.ts")) throw new Error("This release cannot read the saved connection settings");'
   "${compose[@]}" run --rm --no-deps -T app node scripts/check-schema.ts
-  "${compose[@]}" up -d --no-build --wait --wait-timeout 100
+  "${compose[@]}" up -d --no-build --wait --wait-timeout 100 "${services[@]}"
   printf '%s\n' "$release" > "$release_file"
   echo "Rolled back application image to $release"
   exit 0
@@ -66,7 +68,7 @@ fi
 
 "${compose[@]}" build app
 "${compose[@]}" run --rm --no-deps -T app node scripts/check-schema.ts --allow-migration
-if "${compose[@]}" up -d --no-build --wait --wait-timeout 100; then
+if "${compose[@]}" up -d --no-build --wait --wait-timeout 100 "${services[@]}"; then
   printf '%s\n' "$release" > "$release_file"
   echo "Deployed $release"
 else

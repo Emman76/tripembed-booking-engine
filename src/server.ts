@@ -9,6 +9,7 @@ import { IntegrationSettings } from './integration-settings.ts';
 import { validateCatalogue } from './catalogue.ts';
 import { BookingError } from './contracts.ts';
 import { GoogleAccountOAuth } from './google-agency.ts';
+import { deerFlowPlanner } from './travel-planner.ts';
 
 const dataRoot = process.env.BOOKING_DATA_DIR ?? 'data';
 const credentialPath = process.env.GOOGLE_CREDENTIALS_PATH;
@@ -26,6 +27,15 @@ const legacyConcierge = openRouterKey && models.length && Number.isFinite(monthl
   && Number.isFinite(maxRequestCost) && maxRequestCost > 0
   ? { apiKey: openRouterKey, models, monthlyBudget, maxRequestCost } : undefined;
 const appBase = process.env.APP_BASE_URL;
+const deerFlowUrl = process.env.DEERFLOW_BASE_URL?.trim();
+const deerFlowToken = process.env.DEERFLOW_API_TOKEN?.trim();
+const deerFlowUser = process.env.DEERFLOW_USERNAME?.trim();
+const deerFlowPassword = process.env.DEERFLOW_PASSWORD;
+if (deerFlowUrl && (Boolean(deerFlowUser) !== Boolean(deerFlowPassword) || (deerFlowToken && deerFlowUser))) {
+  throw new Error('Configure DeerFlow with a username and password or an API token');
+}
+const deerFlowAuth = deerFlowUser && deerFlowPassword ? { username: deerFlowUser, password: deerFlowPassword } : deerFlowToken;
+const planner = deerFlowUrl ? deerFlowPlanner(deerFlowUrl, deerFlowAuth) : undefined;
 const smtpHost = process.env.SMTP_HOST;
 const smtpFrom = process.env.SMTP_FROM;
 const smtpPort = Number(process.env.SMTP_PORT ?? 587);
@@ -80,6 +90,7 @@ const mockInvoiceIssuer = { ...googleInvoiceIssuer, name: process.env.AGENCY_LEG
 const invoiceIssuer = () => booking.currentBooking.google ? googleInvoiceIssuer : mockInvoiceIssuer;
 const app = createApp(booking, token, true, adminOidc || adminToken || staff.data.length ? {
   oidc: adminOidc, token: adminToken, actor: process.env.ADMIN_ACTOR ?? 'agency-admin', identities: staff.data,
+  plannerConfigured: Boolean(planner),
   get mode() { return booking.currentBooking.google ? 'google' : 'mock'; },
   get sheets() { return booking.currentBooking.sheets; },
   identity: () => booking.currentBooking.google?.identity() ?? Promise.resolve('Local mock'), integrations, googleAccountOAuth,
@@ -118,6 +129,8 @@ const app = createApp(booking, token, true, adminOidc || adminToken || staff.dat
   brand: process.env.AGENCY_BRAND_NAME ?? process.env.AGENCY_LEGAL_NAME,
   stripe: stripeEnabled,
   conciergeSettings: () => ({ enabled: integrations.conciergeEnabled(), connection: integrations.concierge() }),
+  planner,
+  plannerEnabled: () => integrations.plannerEnabled(),
 }, mockInvoiceIssuer);
 let refresh: Promise<string | void> | undefined;
 function refreshCatalogue(): Promise<string | void> {

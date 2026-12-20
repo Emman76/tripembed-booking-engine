@@ -183,6 +183,13 @@
             <p id="concierge-settings-status" role="status"></p>
             <p id="openrouter-last-result" hidden></p>
           </form>
+          <form id="planner-settings">
+            <h3>Travel planner</h3>
+            <label><input type="checkbox" id="planner-enabled" aria-describedby="planner-connection"> Enable the travel planner on the booking site</label>
+            <p id="planner-connection" hidden>Configure the DeerFlow gateway on the server to enable this feature.</p>
+            <div><button>Save travel planner settings</button></div>
+            <p id="planner-settings-status" role="status"></p>
+          </form>
           <form id="google-account-settings" hidden>
             <h3>Google Sheets and Calendar</h3>
             <label>Spreadsheet link or ID <input id="google-account-sheet" maxlength="600" required></label>

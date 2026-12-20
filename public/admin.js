@@ -213,7 +213,7 @@ async function openDashboard() {
 async function loadIntegrationSettings() {
   const response = await fetch('/api/v1/admin/integration-settings', { headers: staffHeaders() });
   if (!response.ok) throw new Error('Could not load connection settings');
-  const { canEdit, concierge, google, googleAccount, googleAccountAvailable, mailAvailable, mail } = await response.json();
+  const { canEdit, concierge, planner, plannerConfigured, google, googleAccount, googleAccountAvailable, mailAvailable, mail } = await response.json();
   at('integration-settings-panel').hidden = !canEdit;
   if (!canEdit) return;
   for (const protocol of ['smtp', 'imap']) {
@@ -221,6 +221,9 @@ async function loadIntegrationSettings() {
     if (mailAvailable) showMailConnection(protocol, mail[protocol]);
   }
   at('concierge-enabled').checked = concierge.enabled;
+  at('planner-enabled').checked = planner.enabled;
+  at('planner-enabled').disabled = !plannerConfigured && !planner.enabled;
+  at('planner-connection').hidden = plannerConfigured;
   at('openrouter-model').value = concierge.model;
   at('openrouter-fallback').value = concierge.fallbackModel;
   at('openrouter-budget').value = concierge.monthlyBudget;
@@ -311,6 +314,14 @@ at('concierge-settings').onsubmit = event => saveConnection(event, 'concierge', 
 }), result => {
   showConciergeConnection(result);
   at('concierge-settings-status').textContent = result.enabled ? 'Concierge enabled.' : 'Concierge disabled.';
+});
+
+at('planner-settings').onsubmit = event => saveConnection(event, 'planner', () => ({
+  enabled: at('planner-enabled').checked,
+}), result => {
+  at('planner-enabled').checked = result.enabled;
+  if (!result.enabled && !at('planner-connection').hidden) at('planner-enabled').disabled = true;
+  at('planner-settings-status').textContent = result.enabled ? 'Travel planner enabled.' : 'Travel planner disabled.';
 });
 
 at('google-settings').onsubmit = event => saveConnection(event, 'google', async () => {
